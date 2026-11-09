@@ -1,0 +1,11 @@
+{
+  "title": "CrossGuard — Cross-Protocol Network Security & Threat Intelligence Platform",
+  "description": "Enterprise Security Operations Center (SOC) dashboard combining NIDS, SIEM, cross-protocol event correlation, and AI-driven anomaly detection.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
