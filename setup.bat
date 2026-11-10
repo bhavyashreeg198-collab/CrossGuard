@@ -93,18 +93,19 @@ if "%S_ANSWER%"=="" set S_ANSWER=eBPF
 rem ----------------------------------------------------------------------
 rem SAVE CONFIGURATION TO FILE
 rem ----------------------------------------------------------------------
+rem SAVE USER TO DATABASE SECURELY (BCRYPT HASHING VIA BACKEND ENGINE)
+rem ----------------------------------------------------------------------
+python -c "from backend.core.database import SessionLocal, UserModel, init_db; from backend.core.security import hash_password; import uuid, datetime; init_db(); db = SessionLocal(); existing = db.query(UserModel).filter(UserModel.username=='%U_NAME%').first(); (db.delete(existing) if existing else None); u = UserModel(id='USR-'+uuid.uuid4().hex[:8], username='%U_NAME%', email='%U_EMAIL%', password_hash=hash_password('%U_PWD%'), pin_hash=hash_password('%U_PIN%') if '%U_PIN%' else None, role='ADMIN', passkey_enabled=True, security_question='%S_QUESTION%', security_answer_hash=hash_password('%S_ANSWER%'.strip().lower()), is_first_time_login=False, is_active=True, created_at=datetime.datetime.now(datetime.timezone.utc).isoformat()+'Z'); db.add(u); db.commit(); db.close(); print('[OK] Account credentials securely hashed and stored in database.')"
+
 if not exist "%~dp0config" mkdir "%~dp0config"
 (
 echo {
 echo   "userName": "%U_NAME%",
 echo   "email": "%U_EMAIL%",
-echo   "passwordHash": "%U_PWD%",
-echo   "pin": "%U_PIN%",
+echo   "migratedToDatabase": true,
 echo   "passkeyEnabled": true,
 echo   "passkeyPhoneType": "%P_TYPE%",
-echo   "securityQuestion": "%S_QUESTION%",
-echo   "securityAnswer": "%S_ANSWER%",
-echo   "isFirstTimeLogin": true
+echo   "securityQuestion": "%S_QUESTION%"
 echo }
 ) > "%~dp0config\credentials.json"
 
@@ -124,19 +125,16 @@ echo.
 echo ======================================================================
 echo Setup completed successfully!
 echo.
-echo Summary of your configuration:
+echo Configuration status:
 echo   - User Name:         %U_NAME%
 echo   - Alert Email:       %U_EMAIL%
-echo   - Master Password:   %U_PWD%
-echo   - 6-Digit PIN:       %U_PIN%
+echo   - Security:          Password & PIN stored as bcrypt hashes in database
 echo   - Phone Passkey:     %P_TYPE%
 echo   - Security Question: %S_QUESTION%
-echo   - Secret Answer:     %S_ANSWER%
 echo.
 echo In the app:
-echo   * First Login:       Requires User Name + AT LEAST TWO authentication methods
-echo   * Returning Logins:  Requires User Name + ONLY ONE authentication method
-echo   * Change Password:   Requires answering your Security Question + a 2nd method
+echo   * Multi-Factor Authentication is verified directly by the backend.
+echo   * No plaintext passwords are saved on disk.
 echo ======================================================================
 echo.
 echo Press any key to continue and close this window...

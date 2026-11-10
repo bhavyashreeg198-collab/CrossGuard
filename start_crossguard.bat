@@ -66,12 +66,9 @@ echo   - Web Dashboard: http://localhost:8443
 echo   - Backend REST:  http://localhost:8000
 echo   - API Docs:      http://localhost:8000/docs
 echo.
-echo   Authentication Credentials:
-echo     * Student/User:  Bhavyashree K.
-echo     * Email:         bhavyashree.soc@crossguard.corp
-echo     * Master Pwd:    CrossGuard@2026
-echo     * 6-Digit PIN:   894102
-echo     * Security Clue: eBPF
+echo   Authentication Notice:
+echo     * Log in using your registered analyst account.
+echo     * Multi-Factor Authentication is enforced on the backend.
 echo.
 echo   (Keep this window open while using the platform)
 echo ======================================================================

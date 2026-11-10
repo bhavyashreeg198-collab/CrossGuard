@@ -41,15 +41,11 @@ echo      - %USERPROFILE%\Desktop\CrossGuard-SOC.bat
 
 echo.
 echo ======================================================================
-echo [STEP 4/4] Default Security Credentials & 2-Factor Authentication:
+echo [STEP 4/4] Security Configuration & Access Control:
 echo ======================================================================
-echo   1. Master Password:       CrossGuard@2026
-echo   2. 6-Digit PIN:           894102
-echo   3. Email for Alerts & OTP: bhavyashree.soc@crossguard.corp
-echo   4. Security Clue Answer:  eBPF
-echo.
-echo   * The application requires verifying ANY TWO methods to unlock the console.
-echo   * You can customize these credentials anytime in the app setup tab.
+echo   * Accounts are secured with bcrypt password hashing in the database.
+echo   * No plaintext credentials are stored on disk.
+echo   * Multi-Factor Authentication is enforced on the backend.
 echo.
 echo ======================================================================
 echo Installation and setup completed successfully!

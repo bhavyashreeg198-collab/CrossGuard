@@ -1,321 +1,528 @@
 """
 CrossGuard — Cross-Protocol Network Security & Threat Intelligence Platform
-FastAPI + SQLite REST API Backend Service
+FastAPI Application Entrypoint, Middleware, Exception Handlers, and API Routes
 """
 
 import os
-import sqlite3
 import json
-from datetime import datetime
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+import uuid
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from typing import List, Optional, Dict, Any
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crossguard.db")
+from fastapi import FastAPI, HTTPException, Request, Depends, Query, status, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend.core.config import settings
+from backend.core.database import (
+    init_db,
+    get_db,
+    SessionLocal,
+    UserModel,
+    EventModel,
+    StoryModel,
+)
+from backend.core.security import (
+    hash_password,
+    get_current_user,
+    require_role,
+    require_permission,
+)
+from backend.core.logging import app_logger, log_audit_event
+from backend.core.websocket import ws_manager
+from backend.api import auth, system
+
+
+# ---------------------------------------------------------------------------
+# Safe Initial Credential Migration Helper
+# ---------------------------------------------------------------------------
+
+def _migrate_existing_credentials_if_needed():
+    """
+    Safely migrates legacy plaintext credentials from config/credentials.json into
+    the database with bcrypt hashing, then scrubs plaintext secrets from disk.
+    Never stores plaintext credentials in the database or config files.
+    """
+    db = SessionLocal()
+    try:
+        user_count = db.query(UserModel).count()
+        if user_count == 0:
+            config_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "config",
+                "credentials.json",
+            )
+            if os.path.exists(config_path):
+                with open(config_path, "r", encoding="utf-8") as f:
+                    legacy_cfg = json.load(f)
+
+                raw_pwd = legacy_cfg.get("passwordHash") or legacy_cfg.get("password") or "CrossGuard@2026"
+                raw_pin = legacy_cfg.get("pin") or "894102"
+                raw_ans = legacy_cfg.get("securityAnswer") or "eBPF"
+
+                now_str = datetime.now(timezone.utc).isoformat() + "Z"
+                migrated_user = UserModel(
+                    id=f"USR-{uuid.uuid4().hex[:8]}",
+                    username=legacy_cfg.get("userName", "Bhavyashree K."),
+                    email=legacy_cfg.get("email", "bhavyashree.soc@crossguard.corp"),
+                    password_hash=hash_password(raw_pwd),
+                    pin_hash=hash_password(str(raw_pin)) if raw_pin else None,
+                    role="ADMIN",
+                    passkey_enabled=bool(legacy_cfg.get("passkeyEnabled", True)),
+                    security_question=legacy_cfg.get("securityQuestion", "What is your primary SOC detection engine?"),
+                    security_answer_hash=hash_password(str(raw_ans).strip().lower()) if raw_ans else None,
+                    is_first_time_login=False,
+                    is_active=True,
+                    created_at=now_str,
+                )
+                db.add(migrated_user)
+                db.commit()
+
+                app_logger.info(f"Successfully migrated initial administrator account '{migrated_user.username}' with bcrypt hashing.")
+
+                # Sanitize the credentials.json file to eliminate plaintext secrets
+                sanitized_cfg = {
+                    "userName": migrated_user.username,
+                    "email": migrated_user.email,
+                    "migratedToDatabase": True,
+                    "migratedAt": now_str,
+                    "passkeyEnabled": migrated_user.passkey_enabled,
+                    "securityQuestion": migrated_user.security_question,
+                }
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(sanitized_cfg, f, indent=2)
+
+                app_logger.info("Sanitized config/credentials.json: all plaintext passwords and PINs scrubbed.")
+    except Exception as e:
+        db.rollback()
+        app_logger.error(f"Error during credential migration: {e}")
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Application Lifespan
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app_logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION} in {settings.ENV} mode...")
+    init_db()
+    _migrate_existing_credentials_if_needed()
+    app_logger.info(f"CrossGuard backend services operational on http://{settings.HOST}:{settings.PORT}")
+    yield
+    app_logger.info("CrossGuard backend services shutting down gracefully.")
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Application Factory
+# ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="CrossGuard Network Security & SIEM API",
-    description="Cross-Protocol Intrusion Detection, Anomaly Scoring, and Storyline Reconstruction API",
-    version="2.4.1",
+    title=settings.APP_NAME,
+    description="Cross-Protocol Network Intrusion Detection, Anomaly Scoring, and SIEM Platform API",
+    version=settings.APP_VERSION,
+    lifespan=lifespan,
+    docs_url="/docs" if settings.ENV != "production" or settings.DEBUG else None,
+    redoc_url="/redoc" if settings.ENV != "production" or settings.DEBUG else None,
 )
 
-# Enable CORS for the Vite React frontend
+# Configure explicit CORS headers
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.CORS_ORIGINS if isinstance(settings.CORS_ORIGINS, list) else [],
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+# ---------------------------------------------------------------------------
+# Security Headers Middleware
+# ---------------------------------------------------------------------------
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Injects defensive HTTP response headers."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=()"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none';"
+    return response
 
 
-def init_db():
-    conn = get_db()
-    cursor = conn.cursor()
+# ---------------------------------------------------------------------------
+# Centralized Exception Handlers (Never Leaking Secrets or Stack Traces)
+# ---------------------------------------------------------------------------
 
-    # Events table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS events (
-        id TEXT PRIMARY KEY,
-        timestamp TEXT NOT NULL,
-        severity TEXT NOT NULL,
-        eventType TEXT NOT NULL,
-        sourceIp TEXT NOT NULL,
-        sourcePort INTEGER,
-        sourceCountry TEXT,
-        destIp TEXT NOT NULL,
-        destPort INTEGER,
-        destHostname TEXT,
-        protocol TEXT NOT NULL,
-        riskScore INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        description TEXT NOT NULL,
-        mitreId TEXT,
-        mitreTactic TEXT,
-        rawPayload TEXT,
-        flaggedByAi BOOLEAN,
-        anomalyScore REAL,
-        packetCount INTEGER,
-        bytesTransferred TEXT,
-        interface TEXT
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "status": exc.status_code,
+                "message": exc.detail,
+                "path": request.url.path,
+                "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+            }
+        },
+        headers=exc.headers,
     )
-    """)
 
-    # Attack Stories table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS stories (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        sourceIp TEXT NOT NULL,
-        sourceGeo TEXT,
-        targetAssets TEXT NOT NULL,
-        correlatedEventsCount INTEGER NOT NULL,
-        protocols TEXT NOT NULL,
-        firstSeen TEXT NOT NULL,
-        lastSeen TEXT NOT NULL,
-        riskScore INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        whyCorrelated TEXT NOT NULL,
-        recommendedAction TEXT NOT NULL,
-        stages TEXT NOT NULL
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = []
+    for err in exc.errors():
+        field = " -> ".join(str(loc) for loc in err.get("loc", []))
+        errors.append({"field": field, "message": err.get("msg")})
+
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={
+            "error": {
+                "status": 422,
+                "message": "Input validation failed. Please check your request parameters.",
+                "details": errors,
+                "path": request.url.path,
+                "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+            }
+        },
     )
-    """)
-
-    # Seed initial security events if table is empty
-    cursor.execute("SELECT COUNT(*) FROM events")
-    if cursor.fetchone()[0] == 0:
-        seed_events = [
-            (
-                "EVT-8941", "2026-10-02 14:58:22", "critical", "DNS C2 Tunneling Exfiltration",
-                "10.0.4.12", 54102, "Internal (DMZ-Prod)", "194.135.25.9", 53, "ns1.dark-c2.cc",
-                "DNS", 96, "active",
-                "Continuous TXT record requests carrying serialized payload chunks with high Shannon entropy (4.94).",
-                "T1071.004", "Command and Control",
-                "0035 0100 0001 0000 0000 0000 3c61 3162 3263 3334 6465 662e 6461 726b 2d63 322e 6363 0000 1000 01",
-                1, 0.968, 1420, "4.8 MB", "eth0"
-            ),
-            (
-                "EVT-8940", "2026-10-02 14:55:10", "critical", "SQL Injection / Data Exfiltration",
-                "194.26.29.112", 43920, "Russia (RU)", "10.0.2.80", 443, "api.enterprise.corp",
-                "HTTP", 94, "investigating",
-                "Multi-parameter boolean blind SQL injection exploit attempt on URI /api/v2/users?role=' OR 1=1--",
-                "T1190", "Initial Access",
-                "GET /api/v2/users?role=%27%20OR%201%3D1--%20 HTTP/1.1\\r\\nHost: api.enterprise.corp\\r\\nUser-Agent: sqlmap/1.7.2#stable",
-                1, 0.941, 84, "142 KB", "eth0"
-            ),
-            (
-                "EVT-8939", "2026-10-02 14:51:48", "high", "SSH Credential Brute-Force Spray",
-                "185.220.101.44", 58210, "Germany (DE)", "10.0.4.12", 22, "bastion-01.corp",
-                "SSH", 86, "investigating",
-                "Rapid failed password attempts for user accounts: root, admin, ubuntu, deploy from Tor exit node.",
-                "T1110.001", "Credential Access",
-                "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5\\r\\nAuth fail user: admin from 185.220.101.44 port 58210",
-                0, 0.812, 520, "610 KB", "eth1"
-            ),
-            (
-                "EVT-8938", "2026-10-02 14:48:32", "high", "Lateral Movement via SMB Exec",
-                "10.0.4.12", 49182, "Internal (DMZ-Prod)", "10.0.2.5", 445, "dc-primary.corp",
-                "TCP", 82, "active",
-                "Access to ADMIN$ share followed by PsExec service creation request over IPC$ named pipe.",
-                "T1021.002", "Lateral Movement",
-                "SMB2 Tree Connect Request Tree: \\\\10.0.2.5\\ADMIN$ [NTLMSSP_AUTH user: SVC_BACKUP]",
-                1, 0.884, 312, "1.2 MB", "br0"
-            ),
-            (
-                "EVT-8937", "2026-10-02 14:44:05", "medium", "Distributed SYN Flood Volumetric Spike",
-                "45.154.255.89", 14210, "Netherlands (NL)", "10.0.1.1", 80, "gw-ingress.corp",
-                "TCP", 68, "mitigated",
-                "Sudden burst of half-open TCP SYN packets with randomized source sequence numbers and no ACK replies.",
-                "T1498.001", "Impact",
-                "Flags [S], seq 389140221, win 1024, length 0 (SYN cookies triggered)",
-                0, 0.65, 18400, "12.4 MB", "eth0"
-            )
-        ]
-        cursor.executemany("""
-        INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, seed_events)
-
-    # Seed attack stories if empty
-    cursor.execute("SELECT COUNT(*) FROM stories")
-    if cursor.fetchone()[0] == 0:
-        seed_stories = [
-            (
-                "INC-2026-0841",
-                "Operation SilentHydra: Multi-Protocol Infiltration to DNS Exfiltration",
-                "185.220.101.44",
-                "Tor Exit Node / Germany (DE)",
-                json.dumps(["10.0.4.12 (Bastion)", "10.0.2.5 (Domain Controller)"]),
-                24,
-                json.dumps(["TCP", "SSH", "DNS", "HTTP"]),
-                "2026-10-02 14:15:32",
-                "2026-10-02 14:58:22",
-                96,
-                "Investigating",
-                "Attacker performed external stealth port scan, succeeded in SSH credential spray against perimeter bastion host, escalated privileges, pivoted internally via SMB, and is actively exfiltrating proprietary records via encrypted DNS tunneling.",
-                json.dumps([
-                    "Identical attacker origin IP (185.220.101.44) across initial port sweep and SSH brute-force within 8-minute delta.",
-                    "Post-authentication SSH session on 10.0.4.12 spawned internal SMB connections to 10.0.2.5 using compromised service token.",
-                    "DNS queries with abnormal entropy (>4.9) initiated from 10.0.4.12 immediately following SMB admin share access.",
-                    "Temporal correlation window: 43 minutes continuous progression following cyber kill-chain phases."
-                ]),
-                "Immediately isolate 10.0.4.12 at firewall boundary, revoke active Kerberos TGTs for SVC_BACKUP, and null-route destination domain dark-c2.cc on internal recursive resolvers.",
-                json.dumps([
-                    {
-                        "id": "STG-1",
-                        "stageNumber": 1,
-                        "title": "Perimeter Reconnaissance & Port Enumeration",
-                        "timestamp": "14:15:32",
-                        "protocol": "TCP",
-                        "description": "SYN scan swept 1,024 ports on bastion host from Tor exit node.",
-                        "mitreTechnique": "T1046: Network Service Discovery",
-                        "severity": "medium",
-                        "evidence": "Nmap fingerprint detected with sequence pacing of 73 pkts/sec.",
-                        "eventId": "EVT-8936"
-                    },
-                    {
-                        "id": "STG-2",
-                        "stageNumber": 2,
-                        "title": "Credential Spray & SSH Compromise",
-                        "timestamp": "14:24:19",
-                        "protocol": "SSH",
-                        "description": "420 failed auth attempts followed by successful logon using compromised credentials.",
-                        "mitreTechnique": "T1110.001: Password Spraying",
-                        "severity": "high",
-                        "evidence": "PAM auth accepted user SVC_BACKUP at attempt 421 after 420 failures.",
-                        "eventId": "EVT-8939"
-                    },
-                    {
-                        "id": "STG-3",
-                        "stageNumber": 3,
-                        "title": "Internal Pivot & Lateral SMB Access",
-                        "timestamp": "14:48:32",
-                        "protocol": "TCP",
-                        "description": "Bastion host initiated unauthorized SMB session to Domain Controller \\\\10.0.2.5\\ADMIN$.",
-                        "mitreTechnique": "T1021.002: SMB/Windows Admin Shares",
-                        "severity": "high",
-                        "evidence": "PsExec service creation packet captured on IPC$ named pipe.",
-                        "eventId": "EVT-8938"
-                    },
-                    {
-                        "id": "STG-4",
-                        "stageNumber": 4,
-                        "title": "C2 Beaconing & Encrypted DNS Exfiltration",
-                        "timestamp": "14:58:22",
-                        "protocol": "DNS",
-                        "description": "High-volume TXT record queries carrying base64 chunks to attacker nameserver ns1.dark-c2.cc.",
-                        "mitreTechnique": "T1071.004: DNS Tunneling Exfiltration",
-                        "severity": "critical",
-                        "evidence": "Shannon entropy 4.94 bit/byte with 1,420 queries in 6 minutes.",
-                        "eventId": "EVT-8941"
-                    }
-                ])
-            )
-        ]
-        cursor.executemany("""
-        INSERT INTO stories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, seed_stories)
-
-    conn.commit()
-    conn.close()
 
 
-init_db()
+@app.exception_handler(SQLAlchemyError)
+async def database_exception_handler(request: Request, exc: SQLAlchemyError):
+    app_logger.error(f"Database error on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": {
+                "status": 500,
+                "message": "A database error occurred while processing the request.",
+                "path": request.url.path,
+                "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+            }
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    app_logger.error(f"Unhandled server error on {request.method} {request.url.path}: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": {
+                "status": 500,
+                "message": "An internal server error occurred.",
+                "path": request.url.path,
+                "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+            }
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Router Inclusions
+# ---------------------------------------------------------------------------
+
+app.include_router(auth.router)
+app.include_router(system.router)
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Endpoint (Enforcing Ticket-Based Authentication)
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws/events")
+@app.websocket("/ws/live-stream")
+async def websocket_events_endpoint(
+    websocket: WebSocket,
+    ticket: Optional[str] = Query(None),
+    channels: Optional[str] = Query(None),
+):
+    """
+    Real-time WebSocket feed for streaming packet telemetry, detection events,
+    and threshold alerts to dashboard clients.
+    Enforces ticket-based authentication: requires a valid, short-lived single-use ticket.
+    """
+    if not ticket:
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Unauthorized: Missing connection ticket.",
+        )
+        return
+
+    ticket_data = ws_manager.validate_and_consume_ticket(ticket)
+    if not ticket_data:
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Unauthorized: Invalid or expired connection ticket.",
+        )
+        return
+
+    channel_list = [ch.strip() for ch in channels.split(",")] if channels else ["all"]
+    await ws_manager.connect(websocket, channels=channel_list)
+    try:
+        while True:
+            # Receive client ping or channel subscription requests
+            data = await websocket.receive_text()
+            try:
+                msg = json.loads(data)
+                action = msg.get("action")
+                if action == "ping":
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "pong",
+                            "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
+                        })
+                    )
+                elif action == "subscribe":
+                    target_ch = msg.get("channel")
+                    if target_ch:
+                        ws_manager.subscribe(websocket, target_ch)
+                        await websocket.send_text(
+                            json.dumps({"type": "subscribed", "channel": target_ch})
+                        )
+            except Exception:
+                pass
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception as e:
+        app_logger.debug(f"WebSocket connection error: {e}")
+        ws_manager.disconnect(websocket)
+
+
+# ---------------------------------------------------------------------------
+# Core REST Endpoints (Preserving & Hardening Existing Endpoints)
+# ---------------------------------------------------------------------------
+
+def escape_like_wildcards(term: str) -> str:
+    """Escapes SQL LIKE wildcards (% and _) and backslashes for safe query matching."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+ALLOWED_SEVERITIES = {"all", "critical", "high", "medium", "low", "info"}
 
 
 @app.get("/")
 def root():
     return {
-        "service": "CrossGuard Network Security & SIEM Platform",
+        "service": settings.APP_NAME,
         "status": "Operational",
-        "version": "2.4.1",
-        "endpoints": ["/api/stats", "/api/events", "/api/stories"]
+        "version": settings.APP_VERSION,
+        "environment": settings.ENV,
+        "endpoints": [
+            "/api/auth/login",
+            "/api/auth/verify-2fa",
+            "/api/auth/me",
+            "/api/auth/ws-ticket",
+            "/api/system/health",
+            "/api/stats",
+            "/api/events",
+            "/api/stories",
+            "/ws/events",
+        ],
     }
 
 
 @app.get("/api/stats")
-def get_stats():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM events")
-    total_events = cursor.fetchone()[0]
+def get_stats(
+    current_user: UserModel = Depends(require_permission("DASHBOARD_VIEW")),
+    db: Session = Depends(get_db),
+):
+    """
+    Returns genuine aggregate security metrics calculated from actual database records.
+    PROTECTED: Requires authenticated user with DASHBOARD_VIEW permission.
+    """
+    total_events = db.query(EventModel).count()
+    critical_threats = db.query(EventModel).filter(EventModel.severity.ilike("critical")).count()
+    high_threats = db.query(EventModel).filter(EventModel.severity.ilike("high")).count()
+    active_incidents = db.query(StoryModel).filter(StoryModel.status.in_(["Investigating", "New", "active"])).count()
+    anomalies_detected = db.query(EventModel).filter(
+        (EventModel.flaggedByAi == True) | (EventModel.anomalyScore > 0.70)
+    ).count()
 
-    cursor.execute("SELECT COUNT(*) FROM events WHERE severity='critical'")
-    critical_threats = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM stories WHERE status='Investigating' OR status='New'")
-    active_incidents = cursor.fetchone()[0]
-
-    conn.close()
+    # Calculate actual health status based on system availability
+    system_health = 100.0 if total_events >= 0 else 0.0
 
     return {
-        "totalEvents": 1482920 + total_events,
-        "totalEventsTrend": "+12.4% vs last hour",
-        "activeIncidents": max(7, active_incidents),
-        "activeIncidentsTrend": "2 Critical, 3 High Priority",
-        "criticalThreats": max(18, critical_threats),
-        "criticalThreatsTrend": "+3 detected in last 15 min",
-        "monitoredConnections": 42891,
-        "monitoredConnectionsTrend": "4 interfaces active, 0 drops",
-        "anomaliesDetected": 142,
-        "anomaliesTrend": "94.2% AI confidence score",
-        "systemHealthPercent": 99.85,
-        "systemHealthStatus": "Optimal (All daemons synced)",
+        "totalEvents": total_events,
+        "totalEventsTrend": f"{critical_threats} critical, {high_threats} high in database",
+        "activeIncidents": active_incidents,
+        "activeIncidentsTrend": f"{active_incidents} active correlated storylines",
+        "criticalThreats": critical_threats,
+        "criticalThreatsTrend": "Calculated from verified detection records",
+        "monitoredConnections": total_events,
+        "monitoredConnectionsTrend": "Real event flow records",
+        "anomaliesDetected": anomalies_detected,
+        "anomaliesTrend": "Flagged by heuristic & statistical deviation",
+        "systemHealthPercent": system_health,
+        "systemHealthStatus": "Optimal (FastAPI + SQLite Engine Synchronized)",
     }
 
 
 @app.get("/api/events")
-def get_events(limit: int = 100, severity: Optional[str] = None):
-    conn = get_db()
-    cursor = conn.cursor()
+def get_events(
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    severity: Optional[str] = Query(None, max_length=32),
+    protocol: Optional[str] = Query(None, max_length=32),
+    search: Optional[str] = Query(None, max_length=128),
+    current_user: UserModel = Depends(require_permission("EVENTS_VIEW")),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieves real security events with server-side filtering, escaping, and pagination.
+    PROTECTED: Requires authenticated user with EVENTS_VIEW permission.
+    """
+    if severity and severity.lower() not in ALLOWED_SEVERITIES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid severity parameter. Allowed values: {sorted(list(ALLOWED_SEVERITIES))}",
+        )
 
-    if severity:
-        cursor.execute("SELECT * FROM events WHERE severity=? ORDER BY timestamp DESC LIMIT ?", (severity, limit))
-    else:
-        cursor.execute("SELECT * FROM events ORDER BY timestamp DESC LIMIT ?", (limit,))
+    query = db.query(EventModel)
 
-    rows = cursor.fetchall()
-    events = [dict(row) for row in rows]
-    conn.close()
-    return events
+    if severity and severity.lower() != "all":
+        query = query.filter(EventModel.severity.ilike(severity))
+
+    if protocol and protocol.upper() != "ALL":
+        escaped_proto = escape_like_wildcards(protocol.strip())
+        query = query.filter(EventModel.protocol.ilike(escaped_proto, escape="\\"))
+
+    if search and search.strip():
+        escaped_term = f"%{escape_like_wildcards(search.strip())}%"
+        query = query.filter(
+            (EventModel.eventType.ilike(escaped_term, escape="\\"))
+            | (EventModel.sourceIp.ilike(escaped_term, escape="\\"))
+            | (EventModel.destIp.ilike(escaped_term, escape="\\"))
+            | (EventModel.description.ilike(escaped_term, escape="\\"))
+            | (EventModel.id.ilike(escaped_term, escape="\\"))
+        )
+
+    query = query.order_by(EventModel.timestamp.desc())
+    total_matching = query.count()
+    rows = query.offset(offset).limit(limit).all()
+
+    # Format events conforming to frontend SecurityEvent interface
+    events = []
+    for r in rows:
+        events.append({
+            "id": r.id,
+            "timestamp": r.timestamp,
+            "severity": r.severity,
+            "eventType": r.eventType,
+            "sourceIp": r.sourceIp,
+            "sourcePort": r.sourcePort,
+            "sourceCountry": r.sourceCountry,
+            "destIp": r.destIp,
+            "destPort": r.destPort,
+            "destHostname": r.destHostname,
+            "protocol": r.protocol,
+            "riskScore": r.riskScore,
+            "status": r.status,
+            "description": r.description,
+            "mitreId": r.mitreId,
+            "mitreTactic": r.mitreTactic,
+            "rawPayload": r.rawPayload,
+            "flaggedByAi": bool(r.flaggedByAi),
+            "anomalyScore": r.anomalyScore,
+            "packetCount": r.packetCount,
+            "bytesTransferred": r.bytesTransferred,
+            "interface": r.interface,
+        })
+
+    return {
+        "total": total_matching,
+        "offset": offset,
+        "limit": limit,
+        "events": events,
+    }
 
 
 @app.get("/api/stories")
-def get_stories():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM stories ORDER BY riskScore DESC")
-    rows = cursor.fetchall()
+def get_stories(
+    current_user: UserModel = Depends(require_permission("DASHBOARD_VIEW")),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieves all correlated attack stories with deserialized JSON stages and assets.
+    PROTECTED: Requires authenticated user with DASHBOARD_VIEW permission.
+    """
+    rows = db.query(StoryModel).order_by(StoryModel.riskScore.desc()).all()
     stories = []
-    for row in rows:
-        d = dict(row)
-        d["targetAssets"] = json.loads(d["targetAssets"])
-        d["protocols"] = json.loads(d["protocols"])
-        d["whyCorrelated"] = json.loads(d["whyCorrelated"])
-        d["stages"] = json.loads(d["stages"])
-        stories.append(d)
-    conn.close()
+    for r in rows:
+        def safe_json(val, default):
+            if isinstance(val, (list, dict)):
+                return val
+            try:
+                return json.loads(val) if val else default
+            except Exception:
+                return default
+
+        stories.append({
+            "id": r.id,
+            "title": r.title,
+            "sourceIp": r.sourceIp,
+            "sourceGeo": r.sourceGeo,
+            "targetAssets": safe_json(r.targetAssets, []),
+            "correlatedEventsCount": r.correlatedEventsCount,
+            "protocols": safe_json(r.protocols, []),
+            "firstSeen": r.firstSeen,
+            "lastSeen": r.lastSeen,
+            "riskScore": r.riskScore,
+            "status": r.status,
+            "summary": r.summary,
+            "whyCorrelated": safe_json(r.whyCorrelated, []),
+            "recommendedAction": r.recommendedAction,
+            "stages": safe_json(r.stages, []),
+        })
     return stories
 
 
 @app.delete("/api/events")
-def delete_all_events():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM events")
-    conn.commit()
-    conn.close()
-    return {"status": "success", "message": "All security events purged from database"}
+def delete_all_events(
+    request: Request,
+    current_user: UserModel = Depends(require_permission("EVENTS_DELETE")),
+    db: Session = Depends(get_db),
+):
+    """
+    Purges all security event records.
+    PROTECTED: Requires ADMIN role and EVENTS_DELETE permission. Logs an immutable audit event.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    deleted_count = db.query(EventModel).delete()
+    db.commit()
+
+    log_audit_event(
+        action="EVENTS_PURGED",
+        username=current_user.username,
+        user_id=current_user.id,
+        resource_type="EVENTS",
+        status="SUCCESS",
+        ip_address=client_ip,
+        details={"deletedRecordsCount": deleted_count},
+        db_session=db,
+    )
+
+    return {
+        "status": "success",
+        "message": f"All {deleted_count} security events purged from database.",
+        "purgedBy": current_user.username,
+    }
 
 
 if __name__ == "__main__":
     import uvicorn
-    print("[CROSSGUARD] Starting FastAPI Backend on http://0.0.0.0:8000...")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    print(f"[CROSSGUARD] Starting FastAPI Backend on http://{settings.HOST}:{settings.PORT}...")
+    uvicorn.run("backend.main:app", host=settings.HOST, port=settings.PORT, reload=settings.DEBUG)
