@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+@page {
+    size: A4;
+    margin: 20mm;
+    @bottom-center {
+        content: counter(page);
+    }
+}
+body { font-family: sans-serif; }
+.page { page-break-after: always; height: 90vh; }
+</style>
+</head>
+<body>
+<div class='page'><h1>Page 1</h1></div>
+<div class='page'><h1>Page 2</h1></div>
+</body>
+</html>

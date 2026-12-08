@@ -35,6 +35,19 @@ from backend.tests.test_audit import TestAuditLogging
 from backend.tests.test_system import TestSystemHealth
 from backend.tests.test_websocket import TestWebSocketManager
 from backend.tests.test_security_hardening import TestSecurityHardening
+from backend.tests.test_packet_capture import (
+    TestPacketCaptureEngine,
+    TestFlowTracker,
+    TestInterfaceDiscovery,
+)
+from backend.tests.test_monitoring import TestMonitoringAPI
+from backend.tests.test_detection import TestDetectionRules, TestDetectionEngineAndAPI
+from backend.tests.test_correlation import TestCorrelationEngine
+from backend.tests.test_ai_anomaly import TestAiAndAnomalyDetection
+from backend.tests.test_reports_response import TestReportsAndResponse
+from backend.tests.test_simulation import TestSimulationLab
+from backend.tests.test_stage9_integration import TestStage9FullIntegration
+from backend.tests.test_stage11_verification import TestStage11FinalVerification
 from backend.core.database import PROD_DB_PATH
 
 
@@ -103,6 +116,18 @@ def run_phase1_test_suite():
     suite.addTests(loader.loadTestsFromTestCase(TestSystemHealth))
     suite.addTests(loader.loadTestsFromTestCase(TestWebSocketManager))
     suite.addTests(loader.loadTestsFromTestCase(TestSecurityHardening))
+    suite.addTests(loader.loadTestsFromTestCase(TestPacketCaptureEngine))
+    suite.addTests(loader.loadTestsFromTestCase(TestFlowTracker))
+    suite.addTests(loader.loadTestsFromTestCase(TestInterfaceDiscovery))
+    suite.addTests(loader.loadTestsFromTestCase(TestMonitoringAPI))
+    suite.addTests(loader.loadTestsFromTestCase(TestDetectionRules))
+    suite.addTests(loader.loadTestsFromTestCase(TestDetectionEngineAndAPI))
+    suite.addTests(loader.loadTestsFromTestCase(TestCorrelationEngine))
+    suite.addTests(loader.loadTestsFromTestCase(TestAiAndAnomalyDetection))
+    suite.addTests(loader.loadTestsFromTestCase(TestReportsAndResponse))
+    suite.addTests(loader.loadTestsFromTestCase(TestSimulationLab))
+    suite.addTests(loader.loadTestsFromTestCase(TestStage9FullIntegration))
+    suite.addTests(loader.loadTestsFromTestCase(TestStage11FinalVerification))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

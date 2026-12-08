@@ -10,6 +10,8 @@ passlib[bcrypt]>=1.7.4
 psutil>=6.0.0
 httpx>=0.27.0
 python-dotenv>=1.0.0
+scapy>=2.5.0
+numpy>=1.24.0
 
 # Secondary agent components (isolated from core SOC pipeline)
 flask>=3.0

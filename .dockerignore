@@ -1,0 +1,59 @@
+# Version control & editor artifacts
+.git
+.gitignore
+.gitattributes
+
+# Secrets, environment files & local credentials (never bake into image)
+.env
+.env.*
+config/
+
+# Runtime state, databases, logs, backups & temp files
+backend/crossguard.db*
+backend/logs/
+backups/
+.run/
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.bak
+.tmp-*
+
+# Python caches & virtualenvs
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+venv/
+.venv/
+env/
+
+# Node build outputs & dependencies (rebuilt cleanly in container)
+node_modules/
+dist/
+build/
+.vite/
+.cache/
+*.tsbuildinfo
+
+# Reports, media, test harnesses & OS scripts
+*.pdf
+CrossGuard_Report.html
+report_body.html
+test_*.html
+test_*.py
+docx_media/
+screenshots/
+legacy_prototype/
+test_page/
+scripts/
+*.bat
+*.ps1
+*.vbs
+*.md
+build_full_report.py
+generate_final_report.py
+create_zip.py
+

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Activity,
   Layers,
@@ -11,6 +11,7 @@ import {
   Download,
   Shield,
   Clock,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -23,36 +24,156 @@ import {
   Tooltip,
   Cell,
 } from 'recharts';
-import { MOCK_TRAFFIC_DATA, PROTOCOL_STATS } from '../../data/mockSecurityData';
+import { MOCK_TRAFFIC_DATA } from '../../data/mockSecurityData';
+import {
+  fetchNetworkInterfaces,
+  fetchActiveFlows,
+  NetworkFlowRecord,
+  NetworkInterfaceInfo,
+} from '../../services/api';
 
 export const NetworkTrafficView: React.FC = () => {
   const [timeRange, setTimeRange] = useState<'1h' | '6h' | '24h' | '7d'>('1h');
   const [selectedInterface, setSelectedInterface] = useState('All Interfaces');
+  const [interfaces, setInterfaces] = useState<NetworkInterfaceInfo[]>([]);
+  const [activeFlows, setActiveFlows] = useState<NetworkFlowRecord[]>([]);
+  const [isLiveTelemetry, setIsLiveTelemetry] = useState(false);
 
-  const topTalkers = [
-    { ip: '10.0.4.12', hostname: 'bastion-01.corp', bytes: '14.2 GB', packets: '8.4M', sessions: 482, share: 28.4 },
-    { ip: '10.0.2.80', hostname: 'api-gateway.corp', bytes: '11.8 GB', packets: '6.9M', sessions: 1240, share: 23.6 },
-    { ip: '185.220.101.44', hostname: 'tor-exit-44.de', bytes: '4.8 GB', packets: '2.1M', sessions: 421, share: 9.6 },
-    { ip: '10.0.2.5', hostname: 'dc-primary.corp', bytes: '3.9 GB', packets: '1.8M', sessions: 610, share: 7.8 },
-    { ip: '194.26.29.112', hostname: 'scanner.ru', bytes: '1.9 GB', packets: '840K', sessions: 180, share: 3.8 },
-  ];
+  // Load genuine host interfaces and active flows
+  useEffect(() => {
+    let isMounted = true;
+    async function loadData() {
+      try {
+        const ifaceRes = await fetchNetworkInterfaces();
+        if (isMounted && ifaceRes.interfaces.length > 0) {
+          setInterfaces(ifaceRes.interfaces);
+        }
 
-  const portBreakdown = [
-    { port: '443 (HTTPS)', count: 24500, volume: '24.1 GB', fill: '#00D6A0' },
-    { port: '80 (HTTP)', count: 12800, volume: '12.4 GB', fill: '#38BDF8' },
-    { port: '53 (DNS)', count: 8900, volume: '4.2 GB', fill: '#F59E0B' },
-    { port: '22 (SSH)', count: 3200, volume: '1.8 GB', fill: '#A855F7' },
-    { port: '445 (SMB)', count: 1800, volume: '980 MB', fill: '#EC4899' },
-    { port: 'Other Ports', count: 4200, volume: '2.1 GB', fill: '#64748B' },
-  ];
+        const flows = await fetchActiveFlows(100);
+        if (isMounted && flows && flows.length > 0) {
+          setActiveFlows(flows);
+          setIsLiveTelemetry(true);
+        }
+      } catch (_e) {}
+    }
 
-  const tcpFlagDistribution = [
-    { flag: 'ACK (Acknowledgment)', pct: 54.2, color: '#00D6A0' },
-    { flag: 'PSH (Push Data)', pct: 24.8, color: '#38BDF8' },
-    { flag: 'SYN (Synchronize)', pct: 12.4, color: '#F59E0B' },
-    { flag: 'FIN (Finish / Teardown)', pct: 6.2, color: '#A855F7' },
-    { flag: 'RST (Reset / Abort)', pct: 2.4, color: '#F05252' },
-  ];
+    loadData();
+    const interval = setInterval(loadData, 2000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Compute top talkers dynamically from live flows if available, or structured baseline
+  const topTalkers = React.useMemo(() => {
+    if (activeFlows.length > 0) {
+      const grouped: Record<string, { bytes: number; packets: number; sessions: number }> = {};
+      let totalB = 0;
+      for (const f of activeFlows) {
+        const ip = f.src_ip || 'unknown';
+        const b = f.bytes || 0;
+        const p = f.packets || 1;
+        totalB += b;
+        if (!grouped[ip]) grouped[ip] = { bytes: 0, packets: 0, sessions: 0 };
+        grouped[ip].bytes += b;
+        grouped[ip].packets += p;
+        grouped[ip].sessions += 1;
+      }
+      return Object.entries(grouped)
+        .sort((a, b) => b[1].bytes - a[1].bytes)
+        .slice(0, 5)
+        .map(([ip, data]) => ({
+          ip,
+          hostname: ip.startsWith('10.') || ip.startsWith('192.168.') ? 'Internal Host' : 'External Peer',
+          bytes: data.bytes > 1024 * 1024 ? `${(data.bytes / (1024 * 1024)).toFixed(1)} MB` : `${(data.bytes / 1024).toFixed(1)} KB`,
+          packets: data.packets > 1000 ? `${(data.packets / 1000).toFixed(1)}K` : String(data.packets),
+          sessions: data.sessions,
+          share: totalB > 0 ? parseFloat(((data.bytes / totalB) * 100).toFixed(1)) : 20.0,
+        }));
+    }
+    return [
+      { ip: '10.0.4.12', hostname: 'bastion-01.corp', bytes: '14.2 GB', packets: '8.4M', sessions: 482, share: 28.4 },
+      { ip: '10.0.2.80', hostname: 'api-gateway.corp', bytes: '11.8 GB', packets: '6.9M', sessions: 1240, share: 23.6 },
+      { ip: '185.220.101.44', hostname: 'tor-exit-44.de', bytes: '4.8 GB', packets: '2.1M', sessions: 421, share: 9.6 },
+      { ip: '10.0.2.5', hostname: 'dc-primary.corp', bytes: '3.9 GB', packets: '1.8M', sessions: 610, share: 7.8 },
+      { ip: '194.26.29.112', hostname: 'scanner.ru', bytes: '1.9 GB', packets: '840K', sessions: 180, share: 3.8 },
+    ];
+  }, [activeFlows]);
+
+  // Compute destination port breakdown dynamically
+  const portBreakdown = React.useMemo(() => {
+    if (activeFlows.length > 0) {
+      const portCounts: Record<number, number> = {};
+      for (const f of activeFlows) {
+        const p = f.dst_port || 80;
+        portCounts[p] = (portCounts[p] || 0) + (f.packets || 1);
+      }
+      const portNames: Record<number, string> = {
+        443: '443 (HTTPS)',
+        80: '80 (HTTP)',
+        53: '53 (DNS)',
+        22: '22 (SSH)',
+        445: '445 (SMB)',
+        8000: '8000 (FastAPI)',
+        5173: '5173 (Vite)',
+        8443: '8443 (Console)',
+      };
+      const colors = ['#00D6A0', '#38BDF8', '#F59E0B', '#A855F7', '#EC4899', '#64748B'];
+      return Object.entries(portCounts)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([portStr, count], idx) => {
+          const p = Number(portStr);
+          return {
+            port: portNames[p] || `Port ${p}`,
+            count,
+            volume: `${Math.round(count * 0.1)} KB`,
+            fill: colors[idx % colors.length],
+          };
+        });
+    }
+    return [
+      { port: '443 (HTTPS)', count: 24500, volume: '24.1 GB', fill: '#00D6A0' },
+      { port: '80 (HTTP)', count: 12800, volume: '12.4 GB', fill: '#38BDF8' },
+      { port: '53 (DNS)', count: 8900, volume: '4.2 GB', fill: '#F59E0B' },
+      { port: '22 (SSH)', count: 3200, volume: '1.8 GB', fill: '#A855F7' },
+      { port: '445 (SMB)', count: 1800, volume: '980 MB', fill: '#EC4899' },
+      { port: 'Other Ports', count: 4200, volume: '2.1 GB', fill: '#64748B' },
+    ];
+  }, [activeFlows]);
+
+  // TCP Flag Distribution
+  const tcpFlagDistribution = React.useMemo(() => {
+    if (activeFlows.length > 0) {
+      let ack = 0, psh = 0, syn = 0, fin = 0, rst = 0, total = 0;
+      for (const f of activeFlows) {
+        const fl = (f.tcp_flags || '').toUpperCase();
+        if (fl.includes('A')) ack++;
+        if (fl.includes('P')) psh++;
+        if (fl.includes('S')) syn++;
+        if (fl.includes('F')) fin++;
+        if (fl.includes('R')) rst++;
+        total++;
+      }
+      if (total > 0) {
+        return [
+          { flag: 'ACK (Acknowledgment)', pct: parseFloat(((ack / total) * 100).toFixed(1)), color: '#00D6A0' },
+          { flag: 'PSH (Push Data)', pct: parseFloat(((psh / total) * 100).toFixed(1)), color: '#38BDF8' },
+          { flag: 'SYN (Synchronize)', pct: parseFloat(((syn / total) * 100).toFixed(1)), color: '#F59E0B' },
+          { flag: 'FIN (Finish / Teardown)', pct: parseFloat(((fin / total) * 100).toFixed(1)), color: '#A855F7' },
+          { flag: 'RST (Reset / Abort)', pct: parseFloat(((rst / total) * 100).toFixed(1)), color: '#F05252' },
+        ];
+      }
+    }
+    return [
+      { flag: 'ACK (Acknowledgment)', pct: 54.2, color: '#00D6A0' },
+      { flag: 'PSH (Push Data)', pct: 24.8, color: '#38BDF8' },
+      { flag: 'SYN (Synchronize)', pct: 12.4, color: '#F59E0B' },
+      { flag: 'FIN (Finish / Teardown)', pct: 6.2, color: '#A855F7' },
+      { flag: 'RST (Reset / Abort)', pct: 2.4, color: '#F05252' },
+    ];
+  }, [activeFlows]);
 
   return (
     <div className="space-y-6 pb-12 animate-fade-in">
@@ -61,8 +182,18 @@ export const NetworkTrafficView: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <Activity className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-base font-bold text-slate-100">
+            <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
               Cross-Protocol Network Traffic & Flow Intelligence
+              {isLiveTelemetry ? (
+                <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-mono border border-emerald-500/30">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                  LIVE SCAPY FLOWS ({activeFlows.length})
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 text-[10px] font-mono border border-slate-700">
+                  BASELINE TELEMETRY
+                </span>
+              )}
             </h2>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -77,10 +208,12 @@ export const NetworkTrafficView: React.FC = () => {
             onChange={(e) => setSelectedInterface(e.target.value)}
             className="px-3 py-1.5 rounded-lg bg-[#0B1220] border border-slate-700 text-xs font-mono text-slate-200 focus:outline-none"
           >
-            <option value="All Interfaces">All Monitored Interfaces (eth0, eth1, br0)</option>
-            <option value="eth0">eth0 - Ingress WAN (10 Gbps)</option>
-            <option value="eth1">eth1 - DMZ Segment</option>
-            <option value="br0">br0 - Core Internal Switch</option>
+            <option value="All Interfaces">All Monitored Interfaces</option>
+            {interfaces.map((iface) => (
+              <option key={iface.id} value={iface.name}>
+                {iface.name} {iface.ipv4_addresses[0] ? `(${iface.ipv4_addresses[0]})` : ''} {iface.is_up ? '• UP' : '• DOWN'}
+              </option>
+            ))}
           </select>
 
           <div className="flex items-center p-1 rounded-lg bg-[#0B1220] border border-slate-800 text-xs font-mono">

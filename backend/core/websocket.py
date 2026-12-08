@@ -7,6 +7,7 @@ ticket-based authentication, and safe broadcasting for telemetry, detections, an
 import json
 import time
 import secrets
+import asyncio
 from typing import List, Dict, Set, Optional, Any
 from fastapi import WebSocket, WebSocketDisconnect
 from backend.core.logging import app_logger
@@ -25,9 +26,24 @@ class WebSocketManager:
             "events": set(),
             "alerts": set(),
             "kpi": set(),
+            "flows": set(),
+            "status": set(),
         }
         # In-memory single-use connection tickets: ticket -> {user_id, username, role, expires_at, used}
         self._tickets: Dict[str, Dict[str, Any]] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def set_event_loop(self, loop: asyncio.AbstractEventLoop):
+        """Stores the primary async event loop for threadsafe cross-thread broadcasting."""
+        self._loop = loop
+
+    def broadcast_threadsafe(self, message: Dict[str, Any], channel: str = "all"):
+        """Schedules a broadcast coroutine from a worker thread to the active asyncio loop."""
+        if self._loop and self._loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self.broadcast(message, channel=channel), self._loop)
+            except Exception as e:
+                app_logger.debug(f"Threadsafe broadcast error: {e}")
 
     def _prune_expired_tickets(self, current_time: float):
         """Removes expired tickets to prevent memory accumulation."""

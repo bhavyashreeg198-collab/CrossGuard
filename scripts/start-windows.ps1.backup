@@ -1,0 +1,80 @@
+# =============================================================================
+# CrossGuard — Service Startup Script for Windows 10 / 11
+# =============================================================================
+# Launches the FastAPI backend (Port 8000) and the Vite frontend (Port 8443/5173).
+# Verifies health endpoints before opening console.
+# =============================================================================
+
+[CmdletBinding()]
+param(
+    [int]$BackendPort = 8000,
+    [string]$BackendHost = "127.0.0.1",
+    [int]$FrontendPort = 8443,
+    [switch]$BackendOnly = $false
+)
+
+$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
+Set-Location $RepoRoot
+
+Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host "  CROSSGUARD SOC PLATFORM — STARTING SERVICES                    " -ForegroundColor Cyan
+Write-Host "=================================================================" -ForegroundColor Cyan
+
+# Check if backend port is already in use
+$existingPort = Get-NetTCPConnection -LocalPort $BackendPort -ErrorAction SilentlyContinue
+if ($existingPort) {
+    Write-Warning "Port $BackendPort is already in use by PID: $($existingPort.OwningProcess)."
+    Write-Host "To stop existing services, run: .\scripts\stop-windows.ps1" -ForegroundColor Yellow
+}
+
+# 1. Start Backend in Background Process
+Write-Host "[*] Step 1: Starting FastAPI backend on http://${BackendHost}:${BackendPort}..." -ForegroundColor White
+$backendProcess = Start-Process python -ArgumentList "-m", "uvicorn", "backend.main:app", "--host", $BackendHost, "--port", "$BackendPort" -PassThru -WindowStyle Minimized
+
+# Save PID to run directory
+$runDir = Join-Path $RepoRoot ".run"
+New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+$backendProcess.Id | Out-File (Join-Path $runDir "backend.pid") -Force
+
+Write-Host "[+] Backend spawned with PID: $($backendProcess.Id)" -ForegroundColor Green
+
+# 2. Wait for Backend Health
+Write-Host "[*] Step 2: Waiting for backend service readiness..." -ForegroundColor White
+$ready = $false
+$retries = 20
+while ($retries -gt 0 -and -not $ready) {
+    Start-Sleep -Milliseconds 600
+    try {
+        $resp = Invoke-RestMethod -Uri "http://${BackendHost}:${BackendPort}/api/system/health" -Method Get -TimeoutSec 2 -ErrorAction SilentlyContinue
+        if ($resp -and $resp.status -eq "ok") {
+            $ready = $true
+        }
+    } catch {}
+    $retries--
+}
+
+if ($ready) {
+    Write-Host "[+] Backend is HEALTHY and OPERATIONAL on http://${BackendHost}:${BackendPort}" -ForegroundColor Green
+} else {
+    Write-Warning "Backend health check timed out. Process is still running; check backend/logs/crossguard.log."
+}
+
+# 3. Start Frontend Dev Server
+if (-not $BackendOnly) {
+    Write-Host "`n[*] Step 3: Launching Vite frontend server (Port $FrontendPort per vite.config.ts)..." -ForegroundColor White
+    $frontendProcess = Start-Process npm -ArgumentList "run", "dev" -PassThru -WindowStyle Minimized
+    $frontendProcess.Id | Out-File (Join-Path $runDir "frontend.pid") -Force
+    Write-Host "[+] Frontend server started with PID: $($frontendProcess.Id)" -ForegroundColor Green
+
+    Write-Host "`n=================================================================" -ForegroundColor Cyan
+    Write-Host "  CROSSGUARD SERVICES ACTIVE!                                    " -ForegroundColor Cyan
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    Write-Host "[*] Web Console: http://localhost:$FrontendPort (Vite Default Port: 8443)" -ForegroundColor Yellow
+    Write-Host "[*] REST API:    http://${BackendHost}:${BackendPort}/api" -ForegroundColor Yellow
+    Write-Host "[*] API Docs:    http://${BackendHost}:${BackendPort}/docs" -ForegroundColor Yellow
+    Write-Host "[*] Stop Script: .\scripts\stop-windows.ps1" -ForegroundColor Gray
+    Write-Host "=================================================================" -ForegroundColor Cyan
+}
+

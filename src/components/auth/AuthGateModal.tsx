@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   RefreshCw,
 } from 'lucide-react';
+import { loginWithBackend, verify2FaWithBackend } from '../../services/api';
 
 export interface AuthConfig {
   userName: string;
@@ -81,6 +82,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
   const [inputIdentifier, setInputIdentifier] = useState(config.userName);
   const [verifiedMethods, setVerifiedMethods] = useState<string[]>([]);
   const [errorMessage, setErrorMessage] = useState('');
+  const [backendSessionId, setBackendSessionId] = useState<string | null>(null);
 
   // Method input values
   const [inputPassword, setInputPassword] = useState('');
@@ -113,15 +115,19 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
 
   // Check login success conditions
   useEffect(() => {
-    // If it's first-time login: requires AT LEAST 2 methods
-    // If it's subsequent login: 1 method is enough!
-    const requiredMethodsCount = config.isFirstTimeLogin ? 2 : 1;
+    // If backend 2FA challenge is active, 2 methods and an access token are required
+    const requiredMethodsCount = backendSessionId ? 2 : (config.isFirstTimeLogin ? 2 : 1);
 
     if (verifiedMethods.length >= requiredMethodsCount) {
+      if (backendSessionId && !sessionStorage.getItem('crossguard_access_token')) {
+        return;
+      }
+
       // Mark first time login as completed in stored config
       const updatedConfig = { ...config, isFirstTimeLogin: false };
       setConfig(updatedConfig);
       localStorage.setItem('crossguard_auth_config', JSON.stringify(updatedConfig));
+      sessionStorage.setItem('crossguard_auth_session', 'true');
 
       onShowToast(
         'Authentication Successful',
@@ -133,7 +139,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
         onAuthenticated();
       }, 600);
     }
-  }, [verifiedMethods, config, onAuthenticated, onShowToast]);
+  }, [verifiedMethods, config, backendSessionId, onAuthenticated, onShowToast]);
 
   if (isAuthenticated) return null;
 
@@ -158,7 +164,7 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
       if (next.length < required) {
         onShowToast(
           `Factor 1 of ${required} Verified`,
-          `Please verify a 2nd method (e.g. PIN, Passkey, or Security Question) to complete enrollment.`,
+          `Please verify a 2nd method (e.g. PIN or Security Question) to complete enrollment.`,
           'info'
         );
         setStep('CHOOSE_METHOD');
@@ -166,21 +172,56 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     }
   };
 
-  // 1. Password Verification
-  const handlePasswordSubmit = (e: React.FormEvent) => {
+  // 1. Password Verification (Calls Backend API /api/auth/login)
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
+
+    // Attempt real backend authentication first
+    const backendRes = await loginWithBackend(inputIdentifier || config.email, inputPassword);
+    if (backendRes.success) {
+      if (backendRes.status === '2FA_REQUIRED' && backendRes.sessionId) {
+        setBackendSessionId(backendRes.sessionId);
+        setVerifiedMethods((prev) => (prev.includes('password') ? prev : [...prev, 'password']));
+        onShowToast(
+          'Primary Authentication Verified',
+          'MFA is required. Please verify with your 6-digit PIN or Security Question.',
+          'info'
+        );
+        setStep('CHOOSE_METHOD');
+        return;
+      }
+      if (backendRes.status === 'AUTHENTICATED') {
+        onMethodSuccess('password');
+        return;
+      }
+    }
+
+    // Graceful offline fallback
     if (inputPassword === config.passwordHash) {
       onMethodSuccess('password');
     } else {
-      setErrorMessage(`Incorrect password. Default: ${config.passwordHash}`);
+      setErrorMessage(backendRes.error || `Incorrect password. Default: ${config.passwordHash}`);
     }
   };
 
-  // 2. PIN Verification
-  const handlePinSubmit = (e: React.FormEvent) => {
+  // 2. PIN Verification (Calls Backend API /api/auth/verify-2fa)
+  const handlePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
+
+    if (backendSessionId) {
+      const vRes = await verify2FaWithBackend(backendSessionId, 'pin', inputPin);
+      if (vRes.success) {
+        onMethodSuccess('pin');
+        return;
+      } else {
+        setErrorMessage(vRes.error || 'PIN verification failed against backend.');
+        return;
+      }
+    }
+
+    // Standalone fallback
     if (inputPin === config.pin) {
       onMethodSuccess('pin');
     } else {
@@ -188,15 +229,20 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     }
   };
 
-  // 3. Passkey / Mobile Fingerprint Simulation
+  // 3. Passkey Verification (Strictly Enforces Policy: Passkeys Unsupported in current release)
   const handlePasskeyScan = () => {
     setPasskeyStatus('verifying');
     setTimeout(() => {
-      setPasskeyStatus('success');
-      setTimeout(() => {
-        onMethodSuccess('passkey');
-      }, 700);
-    }, 1200);
+      setPasskeyStatus('scan');
+      setErrorMessage(
+        'Policy Rejection (HTTP 400): Hardware passkey authentication is unsupported. Please authenticate using PIN or security question.'
+      );
+      onShowToast(
+        'Passkey Unsupported',
+        'Hardware passkeys are disabled. Please use PIN or Security Question.',
+        'warning'
+      );
+    }, 700);
   };
 
   // 4. Email OTP Dispatch & Verification
@@ -221,10 +267,22 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     }
   };
 
-  // 5. Security Question Verification
-  const handleSecurityQuestionSubmit = (e: React.FormEvent) => {
+  // 5. Security Question Verification (Calls Backend API /api/auth/verify-2fa)
+  const handleSecurityQuestionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
+
+    if (backendSessionId) {
+      const vRes = await verify2FaWithBackend(backendSessionId, 'security_question', inputAnswer.trim().toLowerCase());
+      if (vRes.success) {
+        onMethodSuccess('security_question');
+        return;
+      } else {
+        setErrorMessage(vRes.error || 'Security answer rejected by backend.');
+        return;
+      }
+    }
+
     if (inputAnswer.trim().toLowerCase() === config.securityAnswer.trim().toLowerCase()) {
       onMethodSuccess('security_question');
     } else {

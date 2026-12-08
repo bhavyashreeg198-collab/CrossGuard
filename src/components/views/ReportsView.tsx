@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   FileBarChart2,
   Download,
@@ -20,46 +20,73 @@ import {
   Tooltip,
   Cell,
 } from 'recharts';
+import { downloadReportCsv, fetchReportSummary } from '../../services/api';
 
 export const ReportsView: React.FC = () => {
   const [selectedReport, setSelectedReport] = useState('daily');
   const [timeframe, setTimeframe] = useState('24h');
+  const [isExporting, setIsExporting] = useState(false);
+  const [liveSummary, setLiveSummary] = useState<Record<string, any> | null>(null);
 
-  const attackBreakdown = [
-    { category: 'Reconnaissance', count: 48, fill: '#38BDF8' },
-    { category: 'Credential Access', count: 34, fill: '#F59E0B' },
-    { category: 'Execution', count: 28, fill: '#A855F7' },
-    { category: 'Lateral Movement', count: 18, fill: '#EC4899' },
-    { category: 'Exfiltration', count: 12, fill: '#F05252' },
-    { category: 'Impact / DoS', count: 7, fill: '#00D6A0' },
-  ];
+  useEffect(() => {
+    async function loadSummary() {
+      const summary = await fetchReportSummary();
+      if (summary) {
+        setLiveSummary(summary);
+      }
+    }
+    loadSummary();
+  }, []);
+
+  const attackBreakdown = liveSummary?.events_by_severity
+    ? [
+        { category: 'Critical', count: liveSummary.events_by_severity['CRITICAL'] || 0, fill: '#F05252' },
+        { category: 'High', count: liveSummary.events_by_severity['HIGH'] || 0, fill: '#F59E0B' },
+        { category: 'Medium', count: liveSummary.events_by_severity['MEDIUM'] || 0, fill: '#38BDF8' },
+        { category: 'Low', count: liveSummary.events_by_severity['LOW'] || 0, fill: '#00D6A0' },
+      ]
+    : [
+        { category: 'Reconnaissance', count: 48, fill: '#38BDF8' },
+        { category: 'Credential Access', count: 34, fill: '#F59E0B' },
+        { category: 'Execution', count: 28, fill: '#A855F7' },
+        { category: 'Lateral Movement', count: 18, fill: '#EC4899' },
+        { category: 'Exfiltration', count: 12, fill: '#F05252' },
+        { category: 'Impact / DoS', count: 7, fill: '#00D6A0' },
+      ];
 
   const handlePrintPdf = () => {
     window.print();
   };
 
-  const handleExportCsv = () => {
-    const reportData = [
-      ['Category', 'Detected Incidents', 'Severity Weight', 'SLA Adherence'],
-      ['Reconnaissance', 48, 'Medium', '100%'],
-      ['Credential Access', 34, 'High', '98.2%'],
-      ['Execution', 28, 'Critical', '96.4%'],
-      ['Lateral Movement', 18, 'High', '100%'],
-      ['Exfiltration', 12, 'Critical', '100%'],
-      ['Impact / DoS', 7, 'High', '100%'],
-    ];
+  const handleExportCsv = async () => {
+    setIsExporting(true);
+    const downloaded = await downloadReportCsv();
+    setIsExporting(false);
 
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      reportData.map((row) => row.map((cell) => `"${cell}"`).join(',')).join('\n');
+    if (!downloaded) {
+      // Fallback export if backend is offline
+      const reportData = [
+        ['Category', 'Detected Incidents', 'Severity Weight', 'SLA Adherence'],
+        ['Reconnaissance', 48, 'Medium', '100%'],
+        ['Credential Access', 34, 'High', '98.2%'],
+        ['Execution', 28, 'Critical', '96.4%'],
+        ['Lateral Movement', 18, 'High', '100%'],
+        ['Exfiltration', 12, 'Critical', '100%'],
+        ['Impact / DoS', 7, 'High', '100%'],
+      ];
 
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `crossguard_security_report_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+      const csvContent =
+        'data:text/csv;charset=utf-8,' +
+        reportData.map((row) => row.map((cell) => `"${cell}"`).join(',')).join('\n');
+
+      const encodedUri = encodeURI(csvContent);
+      const link = document.createElement('a');
+      link.setAttribute('href', encodedUri);
+      link.setAttribute('download', `crossguard_security_report_${new Date().toISOString().slice(0, 10)}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
   };
 
   return (

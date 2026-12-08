@@ -24,6 +24,10 @@ venv/
 ENV/
 *.egg-info/
 .pytest_cache/
+backups/
+*.db-backup*
+*.sqlite3-backup*
+*.bak
 
 # Platform-managed agentplat state, not project source. In the
 # client-initiated single-repo workspace layout (make's `Path: "."` spec) the

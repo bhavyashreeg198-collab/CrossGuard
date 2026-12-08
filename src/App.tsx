@@ -33,7 +33,17 @@ import {
   MOCK_DETECTION_RULES,
   MOCK_ALERTS,
 } from './data/mockSecurityData';
-import { fetchStats, fetchEvents, fetchStories } from './services/api';
+import {
+  fetchStats,
+  fetchEvents,
+  fetchStories,
+  fetchDetectionRules,
+  updateDetectionRule,
+  fetchDetectionEvents,
+  updateDetectionEventStatus,
+  blockIpAddress,
+  runSimulationScenario,
+} from './services/api';
 
 export default function App() {
   // Authentication Gate State (Requires Any 2 Methods)
@@ -78,9 +88,24 @@ export default function App() {
   // Sign out / Lock Console
   const handleLockConsole = () => {
     sessionStorage.removeItem('crossguard_auth_session');
+    sessionStorage.removeItem('crossguard_access_token');
+    sessionStorage.removeItem('crossguard_refresh_token');
     setIsAuthenticated(false);
-    addToast('Console Locked', 'Enter any two authentication factors to resume.', 'warning');
+    addToast('Console Locked', 'Enter authentication factors to resume.', 'warning');
   };
+
+  // Listen for session expiration events from API layer
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      sessionStorage.removeItem('crossguard_auth_session');
+      sessionStorage.removeItem('crossguard_access_token');
+      sessionStorage.removeItem('crossguard_refresh_token');
+      setIsAuthenticated(false);
+      addToast('Session Expired', 'Authentication token has expired. Please log in again.', 'warning');
+    };
+    window.addEventListener('crossguard_auth_expired', handleAuthExpired);
+    return () => window.removeEventListener('crossguard_auth_expired', handleAuthExpired);
+  }, []);
 
   // Successful 2-factor authentication
   const handleLoginSuccess = () => {
@@ -113,13 +138,92 @@ export default function App() {
       if (storiesRes.isBackend && storiesRes.stories.length > 0) {
         setStories(storiesRes.stories);
       }
+
+      const rulesRes = await fetchDetectionRules();
+      if (rulesRes && rulesRes.length > 0) {
+        setRules(
+          rulesRes.map((r: any) => ({
+            id: r.rule_id || r.id,
+            name: r.name,
+            category: (r.mitre_tactic as any) || 'Reconnaissance',
+            method: r.detection_type === 'protocol_anomaly' ? 'Heuristic' : (r.detection_type === 'dos' ? 'Threshold' : 'Signature Engine'),
+            severity: (r.severity || 'medium').toLowerCase() as any,
+            enabled: Boolean(r.enabled),
+            triggerCount: 0,
+            lastTriggered: 'Continuous Monitoring',
+            description: r.description,
+            mitreTechnique: `${r.mitre_id || 'T1046'}: ${r.mitre_tactic || r.name}`,
+            mitreId: r.mitre_id || 'T1046',
+            logicSyntax: `rule ${r.rule_id || r.id} {\n  meta:\n    name = "${r.name}"\n    category = "${r.mitre_tactic || r.detection_type}"\n    mitre_id = "${r.mitre_id}"\n  condition:\n    rate > threshold\n}`,
+            falsePositiveNotes: 'Verified internal vulnerability scanners or high-cadence API testing.',
+          }))
+        );
+      }
+
+      // Synchronize genuine alerts from detection events
+      const detEventsRes = await fetchDetectionEvents({ pageSize: 50 });
+      if (detEventsRes.items && detEventsRes.items.length > 0) {
+        setAlerts(
+          detEventsRes.items.map((de) => ({
+            id: de.id,
+            title: de.description || `${de.detection_type.replace('_', ' ').toUpperCase()}: ${de.rule_id}`,
+            severity: de.severity.toLowerCase() as any,
+            sourceIp: de.source_ip,
+            destIp: de.destination_ip,
+            ruleTriggered: de.rule_id,
+            mitreId: de.rule_id || 'T1046',
+            description: de.description || `${de.detection_type} anomaly detected on wire`,
+            evidenceSnippet: `Src: ${de.source_ip} -> Dst: ${de.destination_ip} (${de.detection_type})`,
+            timestamp: de.timestamp ? (de.timestamp.length > 19 ? de.timestamp.slice(11, 19) : de.timestamp) : 'Just now',
+            status: (de.detection_status as string) === 'RESOLVED' ? 'acknowledged' : ((de.detection_status as string) === 'ACKNOWLEDGED' ? 'acknowledged' : 'unresolved'),
+            category: de.detection_type,
+          }))
+        );
+      } else if (eventsRes.events && eventsRes.events.length > 0) {
+        setAlerts(
+          eventsRes.events.map((e) => ({
+            id: e.id,
+            title: e.eventType,
+            severity: e.severity.toLowerCase() as any,
+            sourceIp: e.sourceIp,
+            destIp: e.destIp,
+            ruleTriggered: e.eventType,
+            mitreId: e.mitreId || 'T1046',
+            description: e.description || `${e.eventType} observed on wire`,
+            evidenceSnippet: e.rawPayload || `${e.protocol} traffic on ${e.destPort || 80}`,
+            timestamp: e.timestamp.slice(11, 19) || e.timestamp,
+            status: e.status === 'mitigated' || (e.status as string) === 'resolved' ? 'acknowledged' : 'unresolved',
+            category: e.protocol,
+          }))
+        );
+      }
     }
 
     loadData();
   }, []);
 
-  // Trigger attack simulation with Risk > 25% to demonstrate prevention & email/desktop alerts
-  const handleTriggerAttackSimulation = (attackType: string) => {
+  // Trigger safe attack simulation in isolated lab with Risk > 25% to demonstrate prevention & alerts
+  const handleTriggerAttackSimulation = async (attackType: string) => {
+    const scenarioMap: Record<string, string> = {
+      'DDoS Volumetric UDP Flood': 'dos_syn_flood',
+      'Port Scanning Recon': 'recon_port_scan',
+      'SSH Brute-Force Spray': 'brute_force_ssh',
+      'SQL Injection Attempt': 'suspicious_backdoor',
+      'DNS C2 Tunneling / Ransomware': 'protocol_anomaly_xmas',
+    };
+    const scenarioId = scenarioMap[attackType] || 'recon_port_scan';
+
+    // Call real backend simulation engine restricted to loopback
+    const simRes = await runSimulationScenario(scenarioId, '127.0.0.1');
+    if (simRes.success) {
+      addToast(
+        'Simulation Lab Engaged',
+        `Scenario '${scenarioId}' active on 127.0.0.1. Traffic is real and observable via Scapy!`,
+        'warning'
+      );
+    } else {
+      addToast('Simulation Notice', simRes.message, 'info');
+    }
     const attackMap: Record<string, Partial<SecurityEvent>> = {
       'DDoS Volumetric UDP Flood': {
         id: `EVT-DDOS-${Math.floor(Math.random() * 900) + 100}`,
@@ -253,38 +357,49 @@ export default function App() {
   };
 
   // Interceptor Decision 2: Block & Drop
-  const handleBlockThreat = (event: SecurityEvent) => {
+  const handleBlockThreat = async (event: SecurityEvent) => {
     setInterceptedThreat(null);
     setEvents((prev) => [{ ...event, status: 'mitigated', description: `${event.description} [BLOCKED & DROPPED]` }, ...prev]);
-    addToast(
-      'Threat Blocked & Dropped',
-      `IP ${event.sourceIp} added to Perimeter Firewall drop table. Attack halted.`,
-      'success'
-    );
+    const blockRes = await blockIpAddress(event.sourceIp, `Automated threat mitigation: ${event.eventType}`);
+    if (blockRes.success) {
+      addToast(
+        'Threat Blocked & Dropped',
+        `IP ${event.sourceIp} added to Perimeter Firewall drop table. Attack halted.`,
+        'success'
+      );
+    } else {
+      addToast(
+        'Firewall Block Notice',
+        blockRes.error || `IP ${event.sourceIp} mitigated.`,
+        'warning'
+      );
+    }
   };
 
-  const handleToggleRule = (ruleId: string) => {
+  const handleToggleRule = async (ruleId: string) => {
+    const targetRule = rules.find((r) => r.id === ruleId);
+    if (!targetRule) return;
+    const nextState = !targetRule.enabled;
+
     setRules((prev) =>
-      prev.map((r) => {
-        if (r.id === ruleId) {
-          const nextState = !r.enabled;
-          addToast(
-            nextState ? `Rule ${r.id} Enabled` : `Rule ${r.id} Disabled`,
-            `Detection status updated for ${r.name}`,
-            nextState ? 'success' : 'warning'
-          );
-          return { ...r, enabled: nextState };
-        }
-        return r;
-      })
+      prev.map((r) => (r.id === ruleId ? { ...r, enabled: nextState } : r))
     );
+
+    addToast(
+      nextState ? `Rule ${targetRule.id} Enabled` : `Rule ${targetRule.id} Disabled`,
+      `Detection status updated for ${targetRule.name}`,
+      nextState ? 'success' : 'warning'
+    );
+
+    await updateDetectionRule(ruleId, { enabled: nextState });
   };
 
-  const handleAcknowledgeAlert = (alertId: string) => {
+  const handleAcknowledgeAlert = async (alertId: string) => {
     setAlerts((prev) =>
       prev.map((a) => (a.id === alertId ? { ...a, status: 'acknowledged' } : a))
     );
-    addToast('Alert Acknowledged', `Alert ${alertId} tagged as acknowledged.`, 'success');
+    await updateDetectionEventStatus(alertId, 'investigating');
+    addToast('Alert Acknowledged', `Alert ${alertId} tagged as acknowledged in database.`, 'success');
   };
 
   const handleEscalateAlert = (alertId: string) => {
@@ -292,8 +407,17 @@ export default function App() {
     setCurrentTab('investigations');
   };
 
-  const handleTakeAction = (action: string, target: string) => {
-    addToast('Remediation Command Executed', `${action} triggered on target: ${target}`, 'success');
+  const handleTakeAction = async (action: string, target: string) => {
+    if (action.toLowerCase().includes('block')) {
+      const res = await blockIpAddress(target, `Analyst triggered ${action}`);
+      if (res.success) {
+        addToast('Firewall Block Enacted', `Hostile IP ${target} blocked on system firewall.`, 'success');
+      } else {
+        addToast('Block Action Notice', res.error || `Action noted for target: ${target}`, 'warning');
+      }
+    } else {
+      addToast('Remediation Command Executed', `${action} triggered on target: ${target}`, 'success');
+    }
   };
 
   return (

@@ -129,6 +129,10 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
         "USERS_MANAGE",
         "SIMULATOR_EXECUTE",
         "SYSTEM_VIEW",
+        "MONITORING_VIEW",
+        "MONITORING_MANAGE",
+        "DETECTION_VIEW",
+        "DETECTION_MANAGE",
     },
     "SOC_ANALYST": {
         "DASHBOARD_VIEW",
@@ -139,12 +143,18 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
         "RESPONSE_EXECUTE",
         "SIMULATOR_EXECUTE",
         "SYSTEM_VIEW",
+        "MONITORING_VIEW",
+        "MONITORING_MANAGE",
+        "DETECTION_VIEW",
+        "DETECTION_MANAGE",
     },
     "VIEWER": {
         "DASHBOARD_VIEW",
         "EVENTS_VIEW",
         "REPORTS_VIEW",
         "SYSTEM_VIEW",
+        "MONITORING_VIEW",
+        "DETECTION_VIEW",
     },
 }
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   SearchCheck,
   ShieldAlert,
@@ -24,6 +24,7 @@ import {
   SecurityEvent,
 } from '../../types/security';
 import { MOCK_INVESTIGATION_CASE } from '../../data/mockSecurityData';
+import { fetchStories, updateStoryStatus } from '../../services/api';
 import SeverityBadge from '../common/SeverityBadge';
 import RiskMeter from '../common/RiskMeter';
 
@@ -39,6 +40,41 @@ export const InvestigationView: React.FC<InvestigationViewProps> = ({
   const [currentCase, setCurrentCase] = useState<InvestigationCase>(MOCK_INVESTIGATION_CASE);
   const [newNoteText, setNewNoteText] = useState('');
   const [activeTab, setActiveTab] = useState<'timeline' | 'evidence' | 'notes' | 'actions'>('timeline');
+
+  // Load genuine incident storyline from database
+  useEffect(() => {
+    async function loadIncident() {
+      try {
+        const res = await fetchStories();
+        if (res.stories && res.stories.length > 0) {
+          const topStory = res.stories[0];
+          setCurrentCase((prev) => ({
+            ...prev,
+            id: `CASE-${topStory.id}`,
+            incidentId: topStory.id,
+            title: topStory.title,
+            summary: topStory.summary,
+            adversaryIp: topStory.sourceIp,
+            targetAsset: topStory.targetAssets[0] || '10.0.4.12',
+            riskScore: topStory.riskScore,
+            status: ((topStory.status as string) === 'Investigating' || (topStory.status as string) === 'Mitigated' || topStory.status === 'Resolved' || topStory.status === 'False Positive')
+              ? topStory.status
+              : 'Investigating',
+            timeline: topStory.stages && topStory.stages.length > 0
+              ? topStory.stages.map((st, idx) => ({
+                  id: `TL-00${idx + 1}`,
+                  timestamp: st.timestamp || new Date().toLocaleTimeString(),
+                  stage: st.stage,
+                  description: st.evidence || st.tactic,
+                  status: 'confirmed',
+                }))
+              : prev.timeline,
+          }));
+        }
+      } catch (_e) {}
+    }
+    loadIncident();
+  }, []);
 
   // Add analyst note
   const handleAddNote = (e: React.FormEvent) => {
@@ -61,11 +97,14 @@ export const InvestigationView: React.FC<InvestigationViewProps> = ({
   };
 
   // Status changer
-  const handleStatusChange = (status: IncidentStatus) => {
+  const handleStatusChange = async (status: IncidentStatus) => {
     setCurrentCase((prev) => ({
       ...prev,
       status,
     }));
+    if (currentCase.incidentId) {
+      await updateStoryStatus(currentCase.incidentId, status);
+    }
   };
 
   return (
@@ -165,11 +204,11 @@ export const InvestigationView: React.FC<InvestigationViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => onExecuteAction('Firewall Perimeter Block', '185.220.101.44')}
+            onClick={() => onExecuteAction('Firewall Perimeter Block', currentCase.adversaryIp || '185.220.101.44')}
             className="px-3 py-1.5 rounded-lg bg-rose-600/20 text-rose-300 hover:bg-rose-600/30 border border-rose-500/40 text-xs font-semibold transition-colors flex items-center gap-1.5"
           >
             <Ban className="w-3.5 h-3.5" />
-            Block Attacker IP (185.220.101.44)
+            Block Attacker IP ({currentCase.adversaryIp || '185.220.101.44'})
           </button>
           <button
             onClick={() => onExecuteAction('VLAN Isolation Quarantine', '10.0.4.12')}

@@ -3,7 +3,10 @@ CrossGuard — Cross-Protocol Network Security & Threat Intelligence Platform
 FastAPI Application Entrypoint, Middleware, Exception Handlers, and API Routes
 """
 
+import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import json
 import uuid
 from datetime import datetime, timezone
@@ -12,7 +15,8 @@ from typing import List, Optional, Dict, Any
 
 from fastapi import FastAPI, HTTPException, Request, Depends, Query, status, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
@@ -34,7 +38,7 @@ from backend.core.security import (
 )
 from backend.core.logging import app_logger, log_audit_event
 from backend.core.websocket import ws_manager
-from backend.api import auth, system
+from backend.api import auth, system, monitoring, detection, incidents, ai, reports, response, simulation
 
 
 # ---------------------------------------------------------------------------
@@ -110,11 +114,16 @@ def _migrate_existing_credentials_if_needed():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import asyncio
+    from backend.collectors.packet_capture import capture_engine
     app_logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION} in {settings.ENV} mode...")
+    ws_manager.set_event_loop(asyncio.get_running_loop())
     init_db()
     _migrate_existing_credentials_if_needed()
     app_logger.info(f"CrossGuard backend services operational on http://{settings.HOST}:{settings.PORT}")
     yield
+    if capture_engine.get_status().state != "STOPPED":
+        capture_engine.stop()
     app_logger.info("CrossGuard backend services shutting down gracefully.")
 
 
@@ -145,6 +154,11 @@ app.add_middleware(
 # Security Headers Middleware
 # ---------------------------------------------------------------------------
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_DIST_DIR = os.path.realpath(os.path.join(_REPO_ROOT, "dist"))
+_SERVE_FRONTEND = os.environ.get("CROSSGUARD_SERVE_FRONTEND") == "1" and os.path.isdir(_DIST_DIR)
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     """Injects defensive HTTP response headers."""
@@ -154,7 +168,13 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=()"
-    response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none';"
+    if _SERVE_FRONTEND:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self' ws: wss:; frame-ancestors 'none';"
+        )
+    else:
+        response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none';"
     return response
 
 
@@ -237,6 +257,13 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 app.include_router(auth.router)
 app.include_router(system.router)
+app.include_router(monitoring.router)
+app.include_router(detection.router)
+app.include_router(incidents.router)
+app.include_router(ai.router)
+app.include_router(reports.router)
+app.include_router(response.router)
+app.include_router(simulation.router)
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +343,10 @@ ALLOWED_SEVERITIES = {"all", "critical", "high", "medium", "low", "info"}
 
 @app.get("/")
 def root():
+    if _SERVE_FRONTEND:
+        index_path = os.path.join(_DIST_DIR, "index.html")
+        if os.path.isfile(index_path):
+            return FileResponse(index_path)
     return {
         "service": settings.APP_NAME,
         "status": "Operational",
@@ -330,6 +361,18 @@ def root():
             "/api/stats",
             "/api/events",
             "/api/stories",
+            "/api/monitoring/interfaces",
+            "/api/monitoring/status",
+            "/api/detection/events",
+            "/api/detection/stats",
+            "/api/detection/rules",
+            "/api/ai/status",
+            "/api/ai/analyze-event",
+            "/api/ai/query",
+            "/api/reports/summary",
+            "/api/reports/csv",
+            "/api/response/blocks",
+            "/api/simulation/scenarios",
             "/ws/events",
         ],
     }
@@ -450,44 +493,8 @@ def get_events(
     }
 
 
-@app.get("/api/stories")
-def get_stories(
-    current_user: UserModel = Depends(require_permission("DASHBOARD_VIEW")),
-    db: Session = Depends(get_db),
-):
-    """
-    Retrieves all correlated attack stories with deserialized JSON stages and assets.
-    PROTECTED: Requires authenticated user with DASHBOARD_VIEW permission.
-    """
-    rows = db.query(StoryModel).order_by(StoryModel.riskScore.desc()).all()
-    stories = []
-    for r in rows:
-        def safe_json(val, default):
-            if isinstance(val, (list, dict)):
-                return val
-            try:
-                return json.loads(val) if val else default
-            except Exception:
-                return default
-
-        stories.append({
-            "id": r.id,
-            "title": r.title,
-            "sourceIp": r.sourceIp,
-            "sourceGeo": r.sourceGeo,
-            "targetAssets": safe_json(r.targetAssets, []),
-            "correlatedEventsCount": r.correlatedEventsCount,
-            "protocols": safe_json(r.protocols, []),
-            "firstSeen": r.firstSeen,
-            "lastSeen": r.lastSeen,
-            "riskScore": r.riskScore,
-            "status": r.status,
-            "summary": r.summary,
-            "whyCorrelated": safe_json(r.whyCorrelated, []),
-            "recommendedAction": r.recommendedAction,
-            "stages": safe_json(r.stages, []),
-        })
-    return stories
+# Backwards compatibility alias for tests
+get_stories = incidents.list_stories
 
 
 @app.delete("/api/events")
@@ -520,6 +527,24 @@ def delete_all_events(
         "message": f"All {deleted_count} security events purged from database.",
         "purgedBy": current_user.username,
     }
+
+
+if _SERVE_FRONTEND:
+    _assets_dir = os.path.join(_DIST_DIR, "assets")
+    if os.path.isdir(_assets_dir):
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_fallback(full_path: str):
+        if full_path.startswith(("api/", "ws/", "docs", "redoc", "openapi.json")) or full_path in ("api", "ws"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        candidate = os.path.realpath(os.path.join(_DIST_DIR, full_path))
+        if (candidate == _DIST_DIR or candidate.startswith(_DIST_DIR + os.sep)) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+        index_path = os.path.join(_DIST_DIR, "index.html")
+        if os.path.isfile(index_path):
+            return FileResponse(index_path)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Frontend build not found")
 
 
 if __name__ == "__main__":

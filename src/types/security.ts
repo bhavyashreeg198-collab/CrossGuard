@@ -41,6 +41,8 @@ export interface AttackStoryStage {
   mitreTechnique: string;
   severity: Severity;
   evidence: string;
+  stage?: string;
+  tactic?: string;
   eventId?: string;
 }
 
@@ -156,6 +158,7 @@ export interface AlertNotification {
   status: 'unresolved' | 'acknowledged' | 'escalated';
   description: string;
   evidenceSnippet: string;
+  category?: string;
 }
 
 export interface InvestigationNote {
@@ -187,6 +190,8 @@ export interface InvestigationCase {
   summary: string;
   targetAsset: string;
   sourceActor: string;
+  adversaryIp?: string;
+  timeline?: any[];
   relatedEvents: SecurityEvent[];
   analystNotes: InvestigationNote[];
   evidenceItems: { type: string; label: string; value: string }[];

@@ -80,6 +80,54 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const [selectedTimelineMarker, setSelectedTimelineMarker] =
     useState<ThreatActivityMarker>(MOCK_THREAT_TIMELINE_MARKERS[0]);
 
+  // Dynamic severity breakdown from real events
+  const severityBreakdown = React.useMemo(() => {
+    if (events.length > 0) {
+      const counts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0 };
+      for (const e of events) {
+        const s = (e.severity || 'low').toLowerCase();
+        counts[s] = (counts[s] || 0) + 1;
+      }
+      const total = events.length;
+      return [
+        { severity: 'Critical', count: counts.critical, percentage: Math.round((counts.critical / total) * 100), color: '#F05252' },
+        { severity: 'High', count: counts.high, percentage: Math.round((counts.high / total) * 100), color: '#F59E0B' },
+        { severity: 'Medium', count: counts.medium, percentage: Math.round((counts.medium / total) * 100), color: '#38BDF8' },
+        { severity: 'Low', count: counts.low, percentage: Math.round((counts.low / total) * 100), color: '#00D6A0' },
+      ];
+    }
+    return SEVERITY_STATS;
+  }, [events]);
+
+  // Dynamic protocol breakdown from real events
+  const protocolBreakdown = React.useMemo(() => {
+    if (events.length > 0) {
+      const counts: Record<string, number> = {};
+      for (const e of events) {
+        const p = (e.protocol || 'OTHER').toUpperCase();
+        counts[p] = (counts[p] || 0) + 1;
+      }
+      const colors: Record<string, string> = {
+        TCP: '#00D6A0',
+        UDP: '#38BDF8',
+        DNS: '#F59E0B',
+        HTTP: '#A855F7',
+        TLS: '#EC4899',
+        HTTPS: '#EC4899',
+        ICMP: '#64748B',
+      };
+      const total = events.length;
+      return Object.entries(counts).map(([proto, count]) => ({
+        protocol: proto,
+        count,
+        volumeGb: `${(count * 0.1).toFixed(1)}`,
+        percentage: Math.round((count / total) * 100),
+        color: colors[proto] || '#94A3B8',
+      }));
+    }
+    return PROTOCOL_STATS;
+  }, [events]);
+
   // Traffic data for selected range
   const trafficChartData = MOCK_TRAFFIC_DATA[trafficRange];
 
@@ -423,7 +471,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
-                  data={SEVERITY_STATS}
+                  data={severityBreakdown}
                   cx="50%"
                   cy="50%"
                   innerRadius={55}
@@ -431,7 +479,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   paddingAngle={4}
                   dataKey="count"
                 >
-                  {SEVERITY_STATS.map((entry, index) => (
+                  {severityBreakdown.map((entry, index) => (
                     <Cell key={`cell-${index}`} fill={entry.color} />
                   ))}
                 </Pie>
@@ -447,7 +495,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </PieChart>
             </ResponsiveContainer>
             <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-              <span className="text-xl font-bold font-mono text-slate-100">147</span>
+              <span className="text-xl font-bold font-mono text-slate-100">{events.length}</span>
               <span className="text-[10px] text-slate-400 uppercase tracking-widest font-semibold">
                 Threats
               </span>
@@ -456,7 +504,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
           {/* Severity Legend */}
           <div className="grid grid-cols-2 gap-2 pt-3 border-t border-slate-800 text-xs">
-            {SEVERITY_STATS.map((item) => (
+            {severityBreakdown.map((item) => (
               <div
                 key={item.severity}
                 className="flex items-center justify-between p-1.5 rounded bg-[#0B1220]/60 border border-slate-800/80"
@@ -495,7 +543,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
 
           <div className="space-y-3">
-            {PROTOCOL_STATS.map((proto) => (
+            {protocolBreakdown.map((proto) => (
               <div key={proto.protocol} className="space-y-1">
                 <div className="flex items-center justify-between text-xs font-mono">
                   <span className="font-bold text-slate-200">{proto.protocol}</span>

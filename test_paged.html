@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+@page {
+    size: A4;
+    margin: 25mm 20mm 25mm 20mm;
+    @bottom-center {
+        content: counter(page);
+        font-family: 'Times New Roman', serif;
+        font-size: 12pt;
+    }
+}
+@page :first {
+    @bottom-center {
+        content: "";
+    }
+}
+body {
+    font-family: 'Times New Roman', serif;
+    font-size: 13pt;
+    line-height: 1.5;
+}
+.page {
+    page-break-after: always;
+    min-height: 80vh;
+}
+</style>
+</head>
+<body>
+<div class="page">
+    <h1>Cover Page</h1>
+    <p>This is the cover page.</p>
+</div>
+<div class="page">
+    <h1>Chapter 1</h1>
+    <p>This is page 2.</p>
+</div>
+<div class="page">
+    <h1>Chapter 2</h1>
+    <p>This is page 3.</p>
+</div>
+</body>
+</html>
