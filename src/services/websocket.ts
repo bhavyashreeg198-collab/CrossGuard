@@ -5,7 +5,7 @@
  * reconnection with exponential backoff on network or server interruptions.
  */
 
-import { fetchWsTicket } from './api';
+import { fetchWsTicket, API_BASE_URL } from './api';
 
 export type WebSocketChannel = 'packets' | 'flows' | 'alerts' | 'status' | 'all';
 
@@ -42,15 +42,12 @@ class WebSocketTelemetryManager {
 
       // 2. Establish connection to /ws/events with channels
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const envApiUrl = (import.meta as any).env?.VITE_API_URL;
-      let host = '127.0.0.1:8000';
-      if (envApiUrl === '') {
-        host = window.location.host;
-      } else if (envApiUrl) {
+      let host = window.location.host;
+      if (API_BASE_URL) {
         try {
-          host = new URL(envApiUrl).host;
+          host = new URL(API_BASE_URL).host;
         } catch (_e) {
-          host = '127.0.0.1:8000';
+          host = window.location.host;
         }
       }
       const wsUrl = `${protocol}//${host}/ws/events?ticket=${encodeURIComponent(ticket)}&channels=packets,flows,alerts,status`;

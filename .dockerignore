@@ -8,13 +8,14 @@
 .env.*
 config/
 
-# Runtime state, databases, logs, backups & temp files
-backend/crossguard.db*
+# Runtime state, logs, backups & temp files (keep shipped backend/crossguard.db)
 backend/logs/
 backups/
 .run/
-*.db
-*.db-*
+*.db-shm
+*.db-wal
+*.db-journal
+*.db-backup*
 *.sqlite*
 *.log
 *.bak

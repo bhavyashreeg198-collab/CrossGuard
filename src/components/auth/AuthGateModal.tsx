@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield,
   Lock,
@@ -105,6 +105,9 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
   const [newQuestion, setNewQuestion] = useState(config.securityQuestion);
   const [newAnswer, setNewAnswer] = useState('');
 
+  const isCompletingRef = useRef<boolean>(false);
+  const completionTimerRef = useRef<number | null>(null);
+
   // Countdown timer for OTP
   useEffect(() => {
     if (otpTimer > 0) {
@@ -113,35 +116,43 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     }
   }, [otpTimer]);
 
-  // Check login success conditions
   useEffect(() => {
-    // If backend 2FA challenge is active, 2 methods and an access token are required
-    const requiredMethodsCount = backendSessionId ? 2 : (config.isFirstTimeLogin ? 2 : 1);
-
-    if (verifiedMethods.length >= requiredMethodsCount) {
-      if (backendSessionId && !sessionStorage.getItem('crossguard_access_token')) {
-        return;
+    return () => {
+      if (completionTimerRef.current !== null) {
+        window.clearTimeout(completionTimerRef.current);
       }
-
-      // Mark first time login as completed in stored config
-      const updatedConfig = { ...config, isFirstTimeLogin: false };
-      setConfig(updatedConfig);
-      localStorage.setItem('crossguard_auth_config', JSON.stringify(updatedConfig));
-      sessionStorage.setItem('crossguard_auth_session', 'true');
-
-      onShowToast(
-        'Authentication Successful',
-        `Access granted via ${verifiedMethods.join(' + ').toUpperCase()}. Welcome to CrossGuard SOC.`,
-        'success'
-      );
-
-      setTimeout(() => {
-        onAuthenticated();
-      }, 600);
-    }
-  }, [verifiedMethods, config, backendSessionId, onAuthenticated, onShowToast]);
+    };
+  }, []);
 
   if (isAuthenticated) return null;
+
+  const completeAuthentication = (factors: string[]) => {
+    if (isCompletingRef.current) return;
+    if (!sessionStorage.getItem('crossguard_access_token')) {
+      setErrorMessage('Authentication incomplete: server did not issue an access token.');
+      return;
+    }
+
+    isCompletingRef.current = true;
+    const updatedConfig = { ...config, isFirstTimeLogin: false };
+    try {
+      localStorage.setItem('crossguard_auth_config', JSON.stringify(updatedConfig));
+    } catch {
+      // Ignore storage quota errors
+    }
+    sessionStorage.setItem('crossguard_auth_session', 'true');
+    setConfig(updatedConfig);
+
+    onShowToast(
+      'Authentication Successful',
+      `Access granted via ${factors.join(' + ').toUpperCase()}. Welcome to CrossGuard SOC.`,
+      'success'
+    );
+
+    completionTimerRef.current = window.setTimeout(() => {
+      onAuthenticated();
+    }, 300);
+  };
 
   // Handle Identifier Next
   const handleIdentifierSubmit = (e: React.FormEvent) => {
@@ -154,35 +165,20 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     setStep('CHOOSE_METHOD');
   };
 
-  // Helper when a method succeeds
-  const onMethodSuccess = (methodName: string) => {
-    if (!verifiedMethods.includes(methodName)) {
-      const next = [...verifiedMethods, methodName];
-      setVerifiedMethods(next);
-
-      const required = config.isFirstTimeLogin ? 2 : 1;
-      if (next.length < required) {
-        onShowToast(
-          `Factor 1 of ${required} Verified`,
-          `Please verify a 2nd method (e.g. PIN or Security Question) to complete enrollment.`,
-          'info'
-        );
-        setStep('CHOOSE_METHOD');
-      }
-    }
-  };
-
   // 1. Password Verification (Calls Backend API /api/auth/login)
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
 
-    // Attempt real backend authentication first
     const backendRes = await loginWithBackend(inputIdentifier || config.email, inputPassword);
     if (backendRes.success) {
+      const nextFactors = verifiedMethods.includes('password')
+        ? verifiedMethods
+        : [...verifiedMethods, 'password'];
+      setVerifiedMethods(nextFactors);
+
       if (backendRes.status === '2FA_REQUIRED' && backendRes.sessionId) {
         setBackendSessionId(backendRes.sessionId);
-        setVerifiedMethods((prev) => (prev.includes('password') ? prev : [...prev, 'password']));
         onShowToast(
           'Primary Authentication Verified',
           'MFA is required. Please verify with your 6-digit PIN or Security Question.',
@@ -192,17 +188,12 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
         return;
       }
       if (backendRes.status === 'AUTHENTICATED') {
-        onMethodSuccess('password');
+        completeAuthentication(nextFactors);
         return;
       }
     }
 
-    // Graceful offline fallback
-    if (inputPassword === config.passwordHash) {
-      onMethodSuccess('password');
-    } else {
-      setErrorMessage(backendRes.error || `Incorrect password. Default: ${config.passwordHash}`);
-    }
+    setErrorMessage(backendRes.error || 'Authentication failed. Check your username and password.');
   };
 
   // 2. PIN Verification (Calls Backend API /api/auth/verify-2fa)
@@ -210,61 +201,70 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     e.preventDefault();
     setErrorMessage('');
 
-    if (backendSessionId) {
-      const vRes = await verify2FaWithBackend(backendSessionId, 'pin', inputPin);
-      if (vRes.success) {
-        onMethodSuccess('pin');
-        return;
-      } else {
-        setErrorMessage(vRes.error || 'PIN verification failed against backend.');
-        return;
-      }
+    if (!backendSessionId) {
+      setErrorMessage('Please verify your Master Password first to initiate an MFA session.');
+      setStep('VERIFY_PASSWORD');
+      return;
     }
 
-    // Standalone fallback
-    if (inputPin === config.pin) {
-      onMethodSuccess('pin');
-    } else {
-      setErrorMessage(`Incorrect 6-digit PIN. Default: ${config.pin}`);
+    const vRes = await verify2FaWithBackend(backendSessionId, 'pin', inputPin);
+    if (vRes.success) {
+      const nextFactors = verifiedMethods.includes('pin')
+        ? verifiedMethods
+        : [...verifiedMethods, 'pin'];
+      setVerifiedMethods(nextFactors);
+      completeAuthentication(nextFactors);
+      return;
     }
+
+    setErrorMessage(vRes.error || 'PIN verification failed against backend.');
   };
 
   // 3. Passkey Verification (Strictly Enforces Policy: Passkeys Unsupported in current release)
-  const handlePasskeyScan = () => {
+  const handlePasskeyScan = async () => {
     setPasskeyStatus('verifying');
-    setTimeout(() => {
+    if (backendSessionId) {
+      const vRes = await verify2FaWithBackend(backendSessionId, 'passkey', 'touch');
       setPasskeyStatus('scan');
       setErrorMessage(
-        'Policy Rejection (HTTP 400): Hardware passkey authentication is unsupported. Please authenticate using PIN or security question.'
+        vRes.error ||
+          'Policy Rejection (HTTP 400): Hardware passkey authentication is unsupported. Please authenticate using PIN or security question.'
       );
       onShowToast(
         'Passkey Unsupported',
         'Hardware passkeys are disabled. Please use PIN or Security Question.',
         'warning'
       );
-    }, 700);
+      return;
+    }
+    setTimeout(() => {
+      setPasskeyStatus('scan');
+      setErrorMessage(
+        'Policy Rejection (HTTP 400): Hardware passkey authentication is unsupported. Please authenticate using Master Password + PIN or Security Question.'
+      );
+      onShowToast(
+        'Passkey Unsupported',
+        'Hardware passkeys are disabled. Please use PIN or Security Question.',
+        'warning'
+      );
+    }, 300);
   };
 
-  // 4. Email OTP Dispatch & Verification
+  // 4. Email OTP Dispatch & Verification (disabled when server SMTP isn't configured)
   const handleSendOtp = () => {
     const code = Math.floor(100000 + Math.random() * 900000).toString();
     setGeneratedOtp(code);
     setOtpTimer(60);
     onShowToast(
-      'Email OTP Dispatched',
-      `Verification passcode [${code}] sent to ${config.email}`,
-      'info'
+      'Email OTP Unavailable',
+      'Use Master Password + 6-Digit PIN or Security Question to obtain a server token.',
+      'warning'
     );
   };
 
   const handleOtpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage('');
-    if (inputOtp === generatedOtp && generatedOtp !== '') {
-      onMethodSuccess('otp');
-    } else {
-      setErrorMessage('Invalid OTP code. Please enter the 6-digit code received.');
-    }
+    setErrorMessage('Email OTP is not enabled on the server. Use 6-Digit PIN or Security Question.');
   };
 
   // 5. Security Question Verification (Calls Backend API /api/auth/verify-2fa)
@@ -272,22 +272,23 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     e.preventDefault();
     setErrorMessage('');
 
-    if (backendSessionId) {
-      const vRes = await verify2FaWithBackend(backendSessionId, 'security_question', inputAnswer.trim().toLowerCase());
-      if (vRes.success) {
-        onMethodSuccess('security_question');
-        return;
-      } else {
-        setErrorMessage(vRes.error || 'Security answer rejected by backend.');
-        return;
-      }
+    if (!backendSessionId) {
+      setErrorMessage('Please verify your Master Password first to initiate an MFA session.');
+      setStep('VERIFY_PASSWORD');
+      return;
     }
 
-    if (inputAnswer.trim().toLowerCase() === config.securityAnswer.trim().toLowerCase()) {
-      onMethodSuccess('security_question');
-    } else {
-      setErrorMessage(`Incorrect answer. Hint: Default answer is "${config.securityAnswer}"`);
+    const vRes = await verify2FaWithBackend(backendSessionId, 'security_question', inputAnswer.trim().toLowerCase());
+    if (vRes.success) {
+      const nextFactors = verifiedMethods.includes('security_question')
+        ? verifiedMethods
+        : [...verifiedMethods, 'security_question'];
+      setVerifiedMethods(nextFactors);
+      completeAuthentication(nextFactors);
+      return;
     }
+
+    setErrorMessage(vRes.error || 'Security answer rejected by backend.');
   };
 
   // Change Credentials Flow (Requires 2 methods including security question!)
@@ -457,6 +458,11 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
               {/* Option 2: 6-Digit PIN */}
               <button
                 onClick={() => {
+                  if (!backendSessionId) {
+                    setErrorMessage('Step 1 Required: Please verify your Master Password before entering your 6-Digit PIN.');
+                    setStep('VERIFY_PASSWORD');
+                    return;
+                  }
                   setErrorMessage('');
                   setStep('VERIFY_PIN');
                 }}
@@ -464,6 +470,8 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
                 className={`w-full p-3 rounded-xl border text-left flex items-center justify-between transition-all ${
                   verifiedMethods.includes('pin')
                     ? 'bg-emerald-950/20 border-emerald-500/40 opacity-70'
+                    : !backendSessionId
+                    ? 'bg-[#172338]/60 border-slate-800/60 opacity-75 hover:border-slate-700'
                     : 'bg-[#172338] border-slate-800 hover:border-slate-600 hover:bg-[#1E2D47]'
                 }`}
               >
@@ -473,7 +481,9 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
                   </div>
                   <div>
                     <div className="text-xs font-bold text-slate-100">6-Digit Security PIN</div>
-                    <div className="text-[11px] text-slate-400">Hardware or memory PIN code</div>
+                    <div className="text-[11px] text-slate-400">
+                      {!backendSessionId ? 'Verify Master Password first (MFA Factor 2)' : 'Hardware or memory PIN code'}
+                    </div>
                   </div>
                 </div>
                 {verifiedMethods.includes('pin') ? (
@@ -546,6 +556,11 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
               {/* Option 5: Security Question */}
               <button
                 onClick={() => {
+                  if (!backendSessionId) {
+                    setErrorMessage('Step 1 Required: Please verify your Master Password before answering your Security Question.');
+                    setStep('VERIFY_PASSWORD');
+                    return;
+                  }
                   setErrorMessage('');
                   setStep('VERIFY_SECURITY_Q');
                 }}
@@ -553,6 +568,8 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
                 className={`w-full p-3 rounded-xl border text-left flex items-center justify-between transition-all ${
                   verifiedMethods.includes('security_question')
                     ? 'bg-emerald-950/20 border-emerald-500/40 opacity-70'
+                    : !backendSessionId
+                    ? 'bg-[#172338]/60 border-slate-800/60 opacity-75 hover:border-slate-700'
                     : 'bg-[#172338] border-slate-800 hover:border-slate-600 hover:bg-[#1E2D47]'
                 }`}
               >
@@ -562,7 +579,9 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
                   </div>
                   <div>
                     <div className="text-xs font-bold text-slate-100">Security Question Clue</div>
-                    <div className="text-[11px] text-slate-400">Answer your pre-configured secret clue</div>
+                    <div className="text-[11px] text-slate-400">
+                      {!backendSessionId ? 'Verify Master Password first (MFA Factor 2)' : 'Answer your pre-configured secret clue'}
+                    </div>
                   </div>
                 </div>
                 {verifiedMethods.includes('security_question') ? (

@@ -11,8 +11,8 @@ import ipaddress
 import threading
 from typing import Dict, Any, List, Optional
 from scapy.all import IP, TCP, UDP, send
-
 from backend.core.logging import app_logger, log_audit_event
+from backend.collectors.packet_capture import capture_engine
 
 
 # Strict allowlist of permissible simulation destination targets and isolated lab subnets
@@ -59,6 +59,7 @@ class SimulationLabManager:
         self.current_scenario: Optional[str] = None
         self.packets_injected: int = 0
         self.is_running: bool = False
+        self._raw_socket_unavailable: bool = False
 
     def list_scenarios(self) -> List[Dict[str, Any]]:
         """Returns metadata for all available demonstration scenarios."""
@@ -165,6 +166,29 @@ class SimulationLabManager:
                 "message": "Attack simulation traffic emission halted by safety controller.",
             }
 
+    def _emit_packet(self, target_ip: str, tcp_layer: TCP):
+        """
+        Transmits a simulated Scapy packet over raw socket when permitted, and falls back
+        gracefully to direct capture pipeline dissection in unprivileged containers.
+        """
+        pkt = IP(src="127.0.0.1", dst=target_ip) / tcp_layer
+        dispatched_to_wire = False
+
+        if not self._raw_socket_unavailable:
+            try:
+                send(pkt, verbose=False)
+                dispatched_to_wire = True
+            except (PermissionError, OSError):
+                self._raw_socket_unavailable = True
+                app_logger.info(
+                    "SIMULATION LAB | Raw socket permission unavailable; routing simulated packets through local dissection pipeline."
+                )
+
+        if not dispatched_to_wire or capture_engine.get_status().state != "RUNNING":
+            capture_engine.ingest_simulated_packet(pkt)
+
+        self.packets_injected += 1
+
     def _scenario_worker(self, scenario_id: str, target_ip: str):
         """Worker thread executing the selected packet emission script."""
         try:
@@ -174,57 +198,37 @@ class SimulationLabManager:
                 for p in ports:
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=p, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=45000 + (p % 1000), dport=p, flags="S"))
                     time.sleep(0.08)
 
             elif scenario_id == "dos_syn_flood":
                 # 50 rapid SYN packets
-                for _ in range(50):
+                for i in range(50):
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=80, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=50000 + i, dport=80, flags="S"))
                     time.sleep(0.02)
 
             elif scenario_id == "brute_force_ssh":
                 # 10 connection attempts to SSH port 22
-                for _ in range(10):
+                for i in range(10):
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=22, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=52000 + i, dport=22, flags="S"))
                     time.sleep(0.12)
 
             elif scenario_id == "suspicious_backdoor":
-                for p in [31337, 4444]:
+                for i, p in enumerate([31337, 4444]):
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=p, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=53000 + i, dport=p, flags="S"))
                     time.sleep(0.2)
 
             elif scenario_id == "protocol_anomaly_xmas":
-                for _ in range(5):
+                for i in range(5):
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=80, flags="FPU"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=54000 + i, dport=80, flags="FPU"))
                     time.sleep(0.1)
 
             elif scenario_id == "multi_stage_apt":
@@ -232,33 +236,21 @@ class SimulationLabManager:
                 for p in range(80, 95):
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=p, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=55000 + p, dport=p, flags="S"))
                     time.sleep(0.05)
 
                 time.sleep(0.5)
                 # Phase 2: SSH Brute force (8 attempts)
-                for _ in range(8):
+                for i in range(8):
                     if self._stop_signal.is_set():
                         break
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=22, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=56000 + i, dport=22, flags="S"))
                     time.sleep(0.1)
 
                 time.sleep(0.5)
                 # Phase 3: C2 probe
                 if not self._stop_signal.is_set():
-                    try:
-                        send(IP(dst=target_ip)/TCP(dport=4444, flags="S"), verbose=False)
-                        self.packets_injected += 1
-                    except Exception:
-                        pass
+                    self._emit_packet(target_ip, TCP(sport=57001, dport=4444, flags="S"))
 
         except Exception as e:
             app_logger.error(f"Simulation worker error: {e}")

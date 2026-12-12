@@ -465,16 +465,38 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
 
       {/* DRIVER & PERMISSION DIAGNOSTICS WARNING BANNER */}
       {driverDiag && !driverDiag.has_capture_permission && (
-        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-3 text-xs text-amber-200">
-          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <div className="font-bold text-amber-300">Packet Capture Driver & Permission Notice:</div>
-            <div>{driverDiag.status_summary}</div>
-            {driverDiag.remediation_steps && (
-              <pre className="mt-2 p-2 rounded bg-black/40 text-[11px] font-mono text-amber-100 whitespace-pre-wrap">
-                {driverDiag.remediation_steps}
-              </pre>
-            )}
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-start justify-between gap-4 text-xs text-amber-200">
+          <div className="flex items-start gap-3 flex-1 min-w-[260px]">
+            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold text-amber-300">
+                Packet Capture Driver & Permission Notice (Simulation Mode Available):
+              </div>
+              <div>{driverDiag.status_summary}</div>
+              {driverDiag.remediation_steps && (
+                <pre className="mt-2 p-2 rounded bg-black/40 text-[11px] font-mono text-amber-100 whitespace-pre-wrap">
+                  {driverDiag.remediation_steps}
+                </pre>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-col gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onTriggerAttackSimulation('Port Scanning Recon')}
+              className="px-3.5 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 text-xs font-bold flex items-center gap-2 transition-colors"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-300" />
+              Run Demo Port Scan Simulation
+            </button>
+            <button
+              type="button"
+              onClick={() => onTriggerAttackSimulation('DDoS Volumetric UDP Flood')}
+              className="px-3.5 py-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-400/40 text-xs font-bold flex items-center gap-2 transition-colors"
+            >
+              <Flame className="w-3.5 h-3.5 text-rose-300" />
+              Run Demo SYN Flood Simulation
+            </button>
           </div>
         </div>
       )}

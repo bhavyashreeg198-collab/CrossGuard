@@ -11,8 +11,14 @@ import {
   MOCK_ATTACK_STORIES,
 } from '../data/mockSecurityData';
 
-const rawApiUrl = (import.meta as any).env?.VITE_API_URL;
-const API_BASE_URL = rawApiUrl !== undefined ? rawApiUrl : 'http://127.0.0.1:8000';
+const configuredApiUrl = import.meta.env.VITE_API_URL;
+const isStandaloneFrontendDevPort =
+  typeof window !== 'undefined' &&
+  (window.location.port === '8443' || window.location.port === '5173');
+export const API_BASE_URL =
+  import.meta.env.PROD && !isStandaloneFrontendDevPort
+    ? ''
+    : (configuredApiUrl ?? 'http://127.0.0.1:8000');
 
 export interface BackendConnectionStatus {
   isConnected: boolean;
@@ -207,11 +213,12 @@ export async function authenticatedFetch(
 
   // If unauthorized (401), attempt single token rotation and retry
   if (res.status === 401) {
+    const hadSession = sessionStorage.getItem('crossguard_auth_session') === 'true' || Boolean(token);
     const refreshedToken = await refreshAuthToken();
     if (refreshedToken) {
       reqHeaders['Authorization'] = `Bearer ${refreshedToken}`;
       res = await fetch(url, { ...options, headers: reqHeaders });
-    } else {
+    } else if (hadSession) {
       window.dispatchEvent(new CustomEvent('crossguard_auth_expired'));
     }
   }

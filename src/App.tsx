@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopNav } from './components/layout/TopNav';
 import { OverviewView } from './components/views/OverviewView';
@@ -46,9 +46,12 @@ import {
 } from './services/api';
 
 export default function App() {
-  // Authentication Gate State (Requires Any 2 Methods)
+  // Authentication Gate State (Requires valid session + JWT token)
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    return sessionStorage.getItem('crossguard_auth_session') === 'true';
+    return (
+      sessionStorage.getItem('crossguard_auth_session') === 'true' &&
+      Boolean(sessionStorage.getItem('crossguard_access_token'))
+    );
   });
 
   const [currentTab, setCurrentTab] = useState<string>('overview');
@@ -72,57 +75,66 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Add toast helper
-  const addToast = (
+  const addToast = useCallback((
     title: string,
     message?: string,
     type: 'success' | 'warning' | 'error' | 'info' = 'info'
   ) => {
     const id = `toast-${Date.now()}-${Math.random()}`;
     setToasts((prev) => [...prev, { id, title, message, type }]);
-  };
+  }, []);
 
-  const dismissToast = (id: string) => {
+  const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  };
+  }, []);
 
   // Sign out / Lock Console
-  const handleLockConsole = () => {
+  const handleLockConsole = useCallback(() => {
     sessionStorage.removeItem('crossguard_auth_session');
     sessionStorage.removeItem('crossguard_access_token');
     sessionStorage.removeItem('crossguard_refresh_token');
     setIsAuthenticated(false);
     addToast('Console Locked', 'Enter authentication factors to resume.', 'warning');
-  };
+  }, [addToast]);
 
   // Listen for session expiration events from API layer
   useEffect(() => {
     const handleAuthExpired = () => {
+      const wasAuthenticated = sessionStorage.getItem('crossguard_auth_session') === 'true';
       sessionStorage.removeItem('crossguard_auth_session');
       sessionStorage.removeItem('crossguard_access_token');
       sessionStorage.removeItem('crossguard_refresh_token');
       setIsAuthenticated(false);
-      addToast('Session Expired', 'Authentication token has expired. Please log in again.', 'warning');
+      if (wasAuthenticated) {
+        addToast('Session Expired', 'Authentication token has expired. Please log in again.', 'warning');
+      }
     };
     window.addEventListener('crossguard_auth_expired', handleAuthExpired);
     return () => window.removeEventListener('crossguard_auth_expired', handleAuthExpired);
-  }, []);
+  }, [addToast]);
 
   // Successful 2-factor authentication
-  const handleLoginSuccess = () => {
+  const handleLoginSuccess = useCallback(() => {
     sessionStorage.setItem('crossguard_auth_session', 'true');
     setIsAuthenticated(true);
-  };
+  }, []);
 
-  // Initial data loading
+  // Initial & post-login authenticated data loading
   useEffect(() => {
+    if (!isAuthenticated || !sessionStorage.getItem('crossguard_access_token')) {
+      return;
+    }
+
+    let cancelled = false;
     async function loadData() {
       const statsRes = await fetchStats();
+      if (cancelled) return;
       if (statsRes.isBackend) {
         setMetrics(statsRes.stats);
         setIsBackendConnected(true);
         addToast(
           'FastAPI Backend Online',
-          'Database synchronized on http://localhost:8000',
+          'Database synchronized with backend API',
           'success'
         );
       } else {
@@ -130,16 +142,19 @@ export default function App() {
       }
 
       const eventsRes = await fetchEvents();
+      if (cancelled) return;
       if (eventsRes.isBackend && eventsRes.events.length > 0) {
         setEvents(eventsRes.events);
       }
 
       const storiesRes = await fetchStories();
+      if (cancelled) return;
       if (storiesRes.isBackend && storiesRes.stories.length > 0) {
         setStories(storiesRes.stories);
       }
 
       const rulesRes = await fetchDetectionRules();
+      if (cancelled) return;
       if (rulesRes && rulesRes.length > 0) {
         setRules(
           rulesRes.map((r: any) => ({
@@ -200,7 +215,10 @@ export default function App() {
     }
 
     loadData();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, addToast]);
 
   // Trigger safe attack simulation in isolated lab with Risk > 25% to demonstrate prevention & alerts
   const handleTriggerAttackSimulation = async (attackType: string) => {
