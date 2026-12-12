@@ -12,7 +12,7 @@ import uuid
 import threading
 from collections import deque
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Callable, Any, Deque
+from typing import Dict, List, Optional, Tuple, Callable, Any, Deque
 from pydantic import BaseModel, Field
 
 try:

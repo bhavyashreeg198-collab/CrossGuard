@@ -19,3 +19,5 @@ flask-cors>=4.0
 flask-socketio>=5.0
 playwright>=1.40
 ollama>=0.4
+
+email-validator>=2.0.0
